@@ -5,8 +5,9 @@
   参数:
     -SelfTest        构建界面并做自检后退出
     -Screenshot <f>  构建界面, 截图保存为 PNG 后退出 (用于验证界面外观)
+    -UiScale <x>     强制界面缩放倍数 (如 1.75, 仅用于在低 DPI 机器上复现高 DPI 外观; 默认按系统 DPI)
 #>
-param([switch]$SelfTest, [string]$Screenshot = '')
+param([switch]$SelfTest, [string]$Screenshot = '', [double]$UiScale = 0)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -18,6 +19,20 @@ try {
     [void][NpuPlay.Native]::SetProcessDPIAware()
 } catch { }
 [System.Windows.Forms.Application]::EnableVisualStyles()
+
+# ---------------------------------------------------------------- DPI 缩放
+# 不用 WinForms 的 AutoScale (在 PowerShell 里只缩放窗口和字体, 子控件不会跟着缩放, 高 DPI 下会错位/截断),
+# 而是把所有布局数值 (设计值按 96 DPI) 手动乘以缩放倍数, 字体统一用像素单位。
+$script:Scale = 1.0
+try {
+    $g0 = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:Scale = $g0.DpiX / 96.0; $g0.Dispose()
+} catch { }
+if ($UiScale -gt 0) { $script:Scale = $UiScale }
+if ($script:Scale -lt 1.0) { $script:Scale = 1.0 }
+function S([double]$v) { [int][math]::Round($v * $script:Scale) }
+function New-Font([string]$name, [double]$px, [Drawing.FontStyle]$style = [Drawing.FontStyle]::Regular) {
+    New-Object Drawing.Font($name, [single]($px * $script:Scale), $style, [Drawing.GraphicsUnit]::Pixel)
+}
 
 $script:Root      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:DataDir   = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
@@ -43,15 +58,15 @@ function Hex([string]$h) { [Drawing.ColorTranslator]::FromHtml($h) }
 $T = @{
     bg = Hex '#0b1210'; panel = Hex '#12201c'; input = Hex '#0c1512'; hover = Hex '#15241f'
     line = Hex '#243832'; lineStrong = Hex '#355248'; text = Hex '#e8f2ec'; text2 = Hex '#c9d8cf'
-    muted = Hex '#8aa398'; faint = Hex '#5c7268'; accent = Hex '#1ec8a5'; accent2 = Hex '#0e9f82'
+    muted = Hex '#8aa398'; faint = Hex '#728b80'; accent = Hex '#1ec8a5'; accent2 = Hex '#0e9f82'
     onAccent = Hex '#04140f'; pass = Hex '#3dd68c'; warn = Hex '#e6b84d'; fail = Hex '#ff6b6b'
     run = Hex '#4db7ff'; codeBg = Hex '#0a100e'; danger = Hex '#7a2f2f'; dangerHover = Hex '#9a3b3b'
 }
 $script:PenLine = New-Object Drawing.Pen($T.line)
-$fontUi    = New-Object Drawing.Font('Segoe UI', 9)
-$fontBold  = New-Object Drawing.Font('Segoe UI Semibold', 9)
-$fontTitle = New-Object Drawing.Font('Segoe UI Semibold', 17)
-$fontMono  = New-Object Drawing.Font('Consolas', 9)
+$fontUi    = New-Font 'Segoe UI' 12
+$fontBold  = New-Font 'Segoe UI Semibold' 12
+$fontTitle = New-Font 'Segoe UI Semibold' 23
+$fontMono  = New-Font 'Consolas' 12
 
 # ---------------------------------------------------------------- helpers
 function Find-Exe {
@@ -243,13 +258,21 @@ function Set-UpdateBusyText {
     elseif ($script:UpKind -eq 'launcher') { $lblVerL.Text = '正在下载启动器更新...'; $lblVerL.ForeColor = $T.run }
     elseif ($script:UpKind -eq 'npuplay')  { $lblVerN.Text = '正在下载并安装 npu-play...'; $lblVerN.ForeColor = $T.run }
 }
+function Format-UpErr($e) {
+    $t = [string]$e
+    if ($t -match '404|Not Found') { return '更新源不可访问 (仓库为私有或尚无发布, 可安装 gh 并登录)' }
+    if ($t -match '401|403|认证|auth') { return '更新源拒绝访问 (需登录 gh)' }
+    if ($t -match '(?i)timed out|超时|无法连接|remote name|resolve|network|网络') { return '网络不可达' }
+    if ($t.Length -gt 40) { $t = $t.Substring(0, 40) + '...' }
+    return $t
+}
 function Show-UpdateInfo($info, [bool]$silent) {
     $script:UpInfo = $info
     $L = $info.launcher; $N = $info.npuplay
     # 启动器
     $btnUpL.Enabled = $false
     if ($L.error -and -not $L.latest) {
-        $lblVerL.Text = ('启动器  v{0}   (检查失败: {1})' -f $L.current, ([string]$L.error).Substring(0, [math]::Min(70, ([string]$L.error).Length))); $lblVerL.ForeColor = $T.faint
+        $lblVerL.Text = ('启动器  v{0}   (检查失败: {1})' -f $L.current, (Format-UpErr $L.error)); $lblVerL.ForeColor = $T.faint
     } elseif ($L.available) {
         $lblVerL.Text = ('启动器  v{0}  →  v{1}  可更新' -f $L.current, $L.latest); $lblVerL.ForeColor = $T.warn; $btnUpL.Enabled = $true
     } else {
@@ -258,7 +281,7 @@ function Show-UpdateInfo($info, [bool]$silent) {
     # npu-play
     $btnUpN.Enabled = $false
     if ($N.error -and -not $N.latest) {
-        $lblVerN.Text = ('npu-play  {0}   (检查失败: {1})' -f $(if ($N.installed) { 'v' + $N.current } else { '未安装' }), ([string]$N.error).Substring(0, [math]::Min(70, ([string]$N.error).Length))); $lblVerN.ForeColor = $T.faint
+        $lblVerN.Text = ('npu-play  {0}   (检查失败: {1})' -f $(if ($N.installed) { 'v' + $N.current } else { '未安装' }), (Format-UpErr $N.error)); $lblVerN.ForeColor = $T.faint
         $btnUpN.Text = '安装 npu-play'
     } elseif (-not $N.installed) {
         $lblVerN.Text = ('npu-play  未找到    最新 v{0}' -f $N.latest); $lblVerN.ForeColor = $T.warn
@@ -409,8 +432,8 @@ function Set-BtnStyle($b) {
 function New-Ctl($type, $text, $x, $y, $w, $h) {
     $c = New-Object $type
     if ($text -ne $null -and $type -notmatch 'ComboBox|NumericUpDown') { $c.Text = $text }
-    $c.Location = New-Object Drawing.Point($x, $y)
-    $c.Size = New-Object Drawing.Size($w, $h)
+    $c.Location = New-Object Drawing.Point((S $x), (S $y))
+    $c.Size = New-Object Drawing.Size((S $w), (S $h))
     return $c
 }
 function New-Btn($text, $x, $y, $w, $h, [string]$kind = 'secondary') {
@@ -423,6 +446,7 @@ function New-Btn($text, $x, $y, $w, $h, [string]$kind = 'secondary') {
 }
 function New-Label($text, $x, $y, $w, $h, $color = $null) {
     $l = New-Ctl Windows.Forms.Label $text $x $y $w $h
+    $l.AutoSize = $false
     $l.TextAlign = 'MiddleLeft'
     $l.ForeColor = if ($color) { $color } else { $T.text2 }
     return $l
@@ -438,12 +462,37 @@ function Style-Check($c) {
     $c.FlatAppearance.BorderColor = $T.lineStrong; $c.FlatAppearance.CheckedBackColor = $T.accent
     $c.FlatAppearance.MouseOverBackColor = $T.hover
     $c.BackColor = [Drawing.Color]::Transparent
+    # 自绘复选框: 系统扁平复选框的勾选框不随 DPI 缩放, 高分屏下只有一个小黑点
+    $c.Add_Paint({ param($s, $e)
+        $g = $e.Graphics
+        $g.Clear($T.panel)
+        $bs = S 14
+        $by = [int](($s.Height - $bs) / 2)
+        $rc = New-Object Drawing.Rectangle(0, $by, $bs, $bs)
+        $fill = if ($s.Checked) { $T.accent } else { $T.input }
+        $br = New-Object Drawing.SolidBrush($fill); $g.FillRectangle($br, $rc); $br.Dispose()
+        $pen = New-Object Drawing.Pen($(if ($s.Checked) { $T.accent } else { $T.lineStrong }))
+        $g.DrawRectangle($pen, 0, $by, $bs - 1, $bs - 1); $pen.Dispose()
+        if ($s.Checked) {
+            $g.SmoothingMode = 'AntiAlias'
+            $cp = New-Object Drawing.Pen($T.onAccent, [single][math]::Max(1.5, 2 * $script:Scale))
+            $g.DrawLines($cp, [Drawing.PointF[]]@(
+                (New-Object Drawing.PointF([single]($bs * 0.24), [single]($by + $bs * 0.52))),
+                (New-Object Drawing.PointF([single]($bs * 0.43), [single]($by + $bs * 0.72))),
+                (New-Object Drawing.PointF([single]($bs * 0.78), [single]($by + $bs * 0.28)))))
+            $cp.Dispose()
+        }
+        $tr = New-Object Drawing.Rectangle(($bs + (S 6)), 0, ($s.Width - $bs - (S 6)), $s.Height)
+        [Windows.Forms.TextRenderer]::DrawText($g, $s.Text, $s.Font, $tr, $s.ForeColor,
+            [Windows.Forms.TextFormatFlags]::VerticalCenter -bor [Windows.Forms.TextFormatFlags]::Left -bor [Windows.Forms.TextFormatFlags]::NoPrefix)
+    })
+    $c.Add_CheckedChanged({ param($s, $e) $s.Invalidate() })
     return $c
 }
 function New-Card([string]$title, $y, $h) {
     $p = New-Object Windows.Forms.Panel
-    $p.Location = New-Object Drawing.Point(16, $y)
-    $p.Size = New-Object Drawing.Size(788, $h)
+    $p.Location = New-Object Drawing.Point((S 16), (S $y))
+    $p.Size = New-Object Drawing.Size((S 788), (S $h))
     $p.Anchor = 'Top,Left,Right'
     $p.BackColor = $T.panel
     $p.Add_Paint({ param($s, $e) $e.Graphics.DrawRectangle($script:PenLine, 0, 0, $s.Width - 1, $s.Height - 1) })
@@ -456,20 +505,19 @@ function New-Card([string]$title, $y, $h) {
 # ---------------------------------------------------------------- UI
 $form = New-Object Windows.Forms.Form
 $form.Text = 'npu-play 快速启动器'
-$form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
-$form.AutoScaleMode = 'Dpi'
-$form.ClientSize = New-Object Drawing.Size(820, 760)
-$form.MinimumSize = New-Object Drawing.Size(836, 560)
+$form.AutoScaleMode = 'None'
+$form.ClientSize = New-Object Drawing.Size((S 820), (S 760))
+$form.MinimumSize = New-Object Drawing.Size((S 836), (S 560))
 $form.StartPosition = 'CenterScreen'
 $form.Font = $fontUi
 $form.BackColor = $T.bg
 $form.ForeColor = $T.text
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-if ($form.Height -gt $wa.Height) { $form.Height = $wa.Height - 20 }
+if ($form.Height -gt $wa.Height) { $form.Height = $wa.Height - (S 20) }
 
 # --- 页头
 $header = New-Object Windows.Forms.Panel
-$header.Size = New-Object Drawing.Size(820, 66); $header.Dock = 'Top'; $header.BackColor = $T.panel
+$header.Size = New-Object Drawing.Size((S 820), (S 66)); $header.Dock = 'Top'; $header.BackColor = $T.panel
 $header.Add_Paint({ param($s, $e)
     $br = New-Object Drawing.SolidBrush($T.accent); $e.Graphics.FillRectangle($br, 0, $s.Height - 2, $s.Width, 2); $br.Dispose() })
 $lblTitle = New-Label 'NPU Play' 16 8 200 34 $T.accent; $lblTitle.Font = $fontTitle
@@ -481,8 +529,8 @@ $header.Controls.AddRange(@($lblTitle, $lblSub, $lblState, $lblBadge))
 
 # --- 底部日志
 $logPanel = New-Object Windows.Forms.Panel
-$logPanel.Size = New-Object Drawing.Size(820, 130); $logPanel.Dock = 'Bottom'; $logPanel.BackColor = $T.bg
-$logPanel.Padding = New-Object Windows.Forms.Padding(16, 6, 16, 14)
+$logPanel.Size = New-Object Drawing.Size((S 820), (S 130)); $logPanel.Dock = 'Bottom'; $logPanel.BackColor = $T.bg
+$logPanel.Padding = New-Object Windows.Forms.Padding((S 16), (S 6), (S 16), (S 14))
 $txtLog = New-Object Windows.Forms.RichTextBox
 $txtLog.Dock = 'Fill'; $txtLog.ReadOnly = $true; $txtLog.BorderStyle = 'FixedSingle'
 $txtLog.BackColor = $T.codeBg; $txtLog.ForeColor = $T.text2; $txtLog.Font = $fontMono; $txtLog.DetectUrls = $false
@@ -491,7 +539,7 @@ $logPanel.Controls.Add($txtLog)
 
 # --- 中部可滚动区
 $body = New-Object Windows.Forms.Panel
-$body.Size = New-Object Drawing.Size(820, 540); $body.Dock = 'Fill'; $body.AutoScroll = $true; $body.BackColor = $T.bg
+$body.Size = New-Object Drawing.Size((S 820), (S 540)); $body.Dock = 'Fill'; $body.AutoScroll = $true; $body.BackColor = $T.bg
 
 # 卡片1: 程序
 $cardExe = New-Card '程序' 12 90
@@ -560,7 +608,7 @@ $cardVer.Controls.AddRange(@($chkAutoUpd, $btnChkUp, $lblVerL, $lblVerN, $btnUpL
 
 $body.Controls.AddRange(@($cardExe, $cardOpt, $cardRun, $cardTool, $cardVer))
 # 末尾留白, 使滚动区底部不贴边
-$spacer = New-Object Windows.Forms.Label; $spacer.Location = New-Object Drawing.Point(16, 546); $spacer.Size = New-Object Drawing.Size(1, 8); $body.Controls.Add($spacer)
+$spacer = New-Object Windows.Forms.Label; $spacer.Location = New-Object Drawing.Point((S 16), (S 546)); $spacer.Size = New-Object Drawing.Size(1, (S 8)); $body.Controls.Add($spacer)
 
 # 停靠顺序: 先 Fill, 再 Bottom, 最后 Top
 $form.Controls.Add($body)
@@ -721,7 +769,7 @@ if ($Screenshot) {
     Write-Log '> npu-play.exe doctor'
     Write-Log '[PASS] 模型预设 READY'
     Write-Log '警告: QNN 初始化失败'
-    $form.Show(); $form.Activate()
+    $form.TopMost = $true; $form.Show(); $form.Activate()
     $end = (Get-Date).AddMilliseconds(1200); while ((Get-Date) -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30 }
     $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
     $g = [Drawing.Graphics]::FromImage($bmp)
