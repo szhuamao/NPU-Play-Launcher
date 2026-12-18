@@ -1,5 +1,10 @@
-## NPU Play Launcher v1.0.0
+## NPU Play Launcher v1.0.1
 
-- 深色主题 GUI（参考 QAI AppBuilder 配色），带彩色日志
-- 环境检查 / 一键安装（Windows App Runtime 2、QNN 执行提供程序）
-- 新增：检查更新、升级启动器自身、升级 / 安装 npu-play 本体
+- 修复: 升级脚本中日志输出混入返回值, 导致下载 / SHA-256 校验流程出错 (v1.0.0 的「升级 npu-play」会失败, 且校验结果不可靠)
+- 修复: 中文发布说明乱码
+- v1.0.0 用户: 「升级启动器」即可更新到本版本
+
+### v1.0.0
+- 深色主题 GUI (参考 QAI AppBuilder 配色), 带彩色日志
+- 环境检查 / 一键安装 (Windows App Runtime 2、QNN 执行提供程序)
+- 检查更新、升级启动器自身、升级 / 安装 npu-play 本体

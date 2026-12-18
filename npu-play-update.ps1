@@ -32,6 +32,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }   # gh 输出为 UTF-8, 避免中文发布说明乱码
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch {
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -51,12 +52,12 @@ $UpstreamSource = @{ Host = 'github.com'; Repo = 'AKMessi/npu-game-upscaler' }
 
 function Log([string]$m) {
     $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
-    Write-Output $line
+    Write-Host $line
     try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 } catch { }
 }
 function Finish([int]$code) {
     try { Add-Content -LiteralPath $LogFile -Value "[RESULT] $code" -Encoding UTF8 } catch { }
-    Write-Output "[RESULT] $code"
+    Write-Host "[RESULT] $code"
     exit $code
 }
 
@@ -153,7 +154,7 @@ function Expand-ToTemp([string]$zip, [string]$name) {
     return $dir
 }
 function Short-Notes($rel) {
-    $b = [string]$rel.body
+    $b = ([string]$rel.body).TrimStart([char]0xFEFF)
     if ($b.Length -gt 600) { $b = $b.Substring(0, 600) + '...' }
     return $b
 }
@@ -318,6 +319,6 @@ try {
         'Apply'    { Invoke-Apply }
     }
 } catch {
-    Log ("错误: " + $_.Exception.Message)
+    Log ("错误: " + $_.Exception.Message + " @ " + $_.InvocationInfo.PositionMessage)
     Finish 1
 }
