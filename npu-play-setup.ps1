@@ -1,0 +1,305 @@
+﻿<#
+.SYNOPSIS
+  npu-play 环境检查 / 自动安装脚本 (Windows 11 ARM64 + 骁龙 X)
+
+.DESCRIPTION
+  npu-play.exe 运行依赖三样东西, 它自己不会安装:
+    1. Windows App Runtime 2.x (ARM64)  -> 提供 onnxruntime.dll
+         包名  Microsoft.WindowsAppRuntime.2          本脚本用 winget 安装
+    2. Windows ML 高通 QNN 执行提供程序 (ARM64)
+         包名  Microsoft.WinML.Qualcomm.QNN.EP.2      本脚本通过 Windows Update 安装
+         (对应更新 KB5096135「Qualcomm QNN Execution Provider update」)
+    3. 高通 Hexagon NPU 驱动 >= 30.0.140.0            本脚本只检查并提示, 不自动装驱动
+
+  默认只检查; 加 -Install 才会安装缺失项 (需要管理员, 脚本会自己弹 UAC 提权)。
+
+.PARAMETER Install   安装缺失组件
+.PARAMETER Exe       npu-play.exe 路径; 提供时在环境就绪后运行 `doctor` 做最终验证
+.PARAMETER LogFile   日志文件 (默认 %LOCALAPPDATA%\npu-play-launcher\setup-时间.log)
+.PARAMETER Fast      跳过较慢的 NPU 驱动查询和 doctor (启动器自动检查用)
+.PARAMETER SkipPlatformCheck  仅用于测试: 跳过 "必须是 ARM64" 的判断
+
+.NOTES  退出码
+   0  环境就绪
+  10  缺少组件 (仅检查模式)
+  11  已尝试安装, 仍缺少组件
+  12  安装完成但需要重启系统
+  13  平台不支持 (不是 Windows 11 ARM64 / 版本过低)
+  14  需要管理员权限但未获得 (UAC 被拒绝)
+  日志最后一行固定为 "[RESULT] <退出码>"。
+#>
+[CmdletBinding()]
+param(
+    [switch]$Install,
+    [string]$Exe = '',
+    [string]$LogFile = '',
+    [switch]$Fast,
+    [switch]$SkipPlatformCheck,
+    [switch]$Elevated
+)
+
+$ErrorActionPreference = 'Stop'
+$script:Self = $MyInvocation.MyCommand.Path
+if (-not $LogFile) {
+    $dir = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $LogFile = Join-Path $dir ('setup-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
+$utf8 = New-Object Text.UTF8Encoding($false)
+
+$WarName = 'Microsoft.WindowsAppRuntime.2'
+$QnnName = 'Microsoft.WinML.Qualcomm.QNN.EP.2'
+$QnnRel  = 'ExecutionProvider\onnxruntime_providers_qnn.dll'
+$MinNpuDriver = [version]'30.0.140.0'
+
+# ------------------------------------------------------------ 输出
+function Say([string]$Level, [string]$Msg) {
+    $color = switch ($Level) { 'OK' {'Green'} 'WARN' {'Yellow'} 'FAIL' {'Red'} 'STEP' {'Cyan'} default {'Gray'} }
+    $line = '[{0}] {1}' -f $Level, $Msg
+    Write-Host $line -ForegroundColor $color
+    try { [IO.File]::AppendAllText($LogFile, $line + [Environment]::NewLine, $utf8) } catch { }
+}
+function Finish([int]$Code) {
+    Say 'RESULT' $Code
+    exit $Code
+}
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ------------------------------------------------------------ 状态探测
+function Get-NativeArch {
+    $a = $env:PROCESSOR_ARCHITEW6432
+    if (-not $a) { $a = $env:PROCESSOR_ARCHITECTURE }
+    return $a
+}
+
+function Get-WarState {
+    $p = Get-AppxPackage -Name $WarName -ErrorAction SilentlyContinue |
+         Where-Object { "$($_.Architecture)" -eq 'Arm64' -and $_.InstallLocation -and
+                        (Test-Path -LiteralPath (Join-Path $_.InstallLocation 'onnxruntime.dll')) } |
+         Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+    return $p
+}
+
+function Get-QnnState {
+    $p = Get-AppxPackage -Name $QnnName -ErrorAction SilentlyContinue |
+         Where-Object { "$($_.Architecture)" -eq 'Arm64' -and $_.InstallLocation -and
+                        (Test-Path -LiteralPath (Join-Path $_.InstallLocation $QnnRel)) } |
+         Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+    return $p
+}
+
+# 名字对不上时的兜底: 任何带 QNN EP 的 WinML 包
+function Get-QnnAlternatives {
+    @(Get-AppxPackage -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match 'WinML.*(Qualcomm|QNN)|Qualcomm.*QNN.*EP' -and "$($_.Architecture)" -eq 'Arm64' })
+}
+
+function Get-NpuDriver {
+    try {
+        Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop |
+            Where-Object { $_.DeviceName -match 'NPU|Hexagon' } |
+            Select-Object -First 1
+    } catch { $null }
+}
+
+# ------------------------------------------------------------ 安装步骤
+function Install-War {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Say 'FAIL' 'winget (应用安装程序) 不可用, 无法自动安装 Windows App Runtime 2。'
+        Say 'INFO' '请从 Microsoft Store 更新「应用安装程序」, 或手动安装: https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads'
+        return
+    }
+    Say 'STEP' '用 winget 安装 Windows App Runtime 2.x (ARM64) ...'
+    $ErrorActionPreference = 'Continue'
+    $out = & winget install --id Microsoft.WindowsAppRuntime.2 --exact --silent `
+            --accept-package-agreements --accept-source-agreements 2>&1
+    $out | ForEach-Object { $s = "$_".Trim(); if ($s -and $s -notmatch '^[\\|/\-\s█▒]+$') { Say 'INFO' "winget: $s" } }
+    # winget 对 "已安装 / 无需升级" 也会返回非 0, 所以以重新探测结果为准
+}
+
+function Install-QnnViaWindowsUpdate {
+    Say 'STEP' '通过 Windows Update 查找 Qualcomm QNN Execution Provider 更新 (可能需要几十秒) ...'
+    $session  = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+
+    # 先看更新历史, 帮助判断「装过但包不可见」的情况
+    try {
+        $hist = $searcher.QueryHistory(0, 200)
+        for ($i = 0; $i -lt $hist.Count; $i++) {
+            $h = $hist.Item($i)
+            if ($h.Title -match 'QNN|Qualcomm.*Execution Provider') {
+                Say 'INFO' ("更新历史: {0}  结果码={1}  {2:yyyy-MM-dd}" -f $h.Title, $h.ResultCode, $h.Date)
+            }
+        }
+    } catch { }
+
+    function Find-Updates {
+        $r = $searcher.Search('IsInstalled=0 and IsHidden=0')
+        $found = @()
+        for ($i = 0; $i -lt $r.Updates.Count; $i++) {
+            $u = $r.Updates.Item($i)
+            if ($u.Title -match 'QNN|Qualcomm.*Execution Provider') { $found += $u }
+        }
+        return ,$found
+    }
+
+    $updates = Find-Updates
+    if ($updates.Count -eq 0) {
+        Say 'INFO' 'Windows Update 目前没有提供 QNN EP 更新, 触发一次扫描后重试 ...'
+        try { Start-Process -FilePath "$env:SystemRoot\System32\UsoClient.exe" -ArgumentList 'StartScan' -WindowStyle Hidden } catch { }
+        Start-Sleep -Seconds 40
+        $updates = Find-Updates
+    }
+    if ($updates.Count -eq 0) {
+        Say 'WARN' 'Windows Update 仍未提供 QNN EP 更新。常见原因:'
+        Say 'INFO' '  1) 系统不是最新累积更新 (需 Windows 11 24H2/25H2 并装好最新补丁) -> 先在「设置 > Windows 更新」里更新并重启'
+        Say 'INFO' '  2) 更新被暂停 / 被组织策略(WSUS)限制'
+        Say 'INFO' '  3) 高通 NPU 驱动过旧或未安装 (需 >= 30.0.140.0), Windows Update 会按硬件匹配组件'
+        return $false
+    }
+
+    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $updates) {
+        Say 'INFO' ("发现更新: {0}" -f $u.Title)
+        if (-not $u.EulaAccepted) { $u.AcceptEula() }
+        [void]$coll.Add($u)
+    }
+    Say 'STEP' '下载更新 ...'
+    $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll
+    $dr = $dl.Download()
+    if ($dr.ResultCode -ne 2) { Say 'FAIL' ("下载失败, 结果码 {0} (HRESULT 0x{1:X8})" -f $dr.ResultCode, $dr.HResult); return $false }
+    Say 'STEP' '安装更新 ...'
+    $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
+    $ir = $inst.Install()
+    if ($ir.ResultCode -ne 2 -and $ir.ResultCode -ne 3) { Say 'FAIL' ("安装失败, 结果码 {0} (HRESULT 0x{1:X8})" -f $ir.ResultCode, $ir.HResult); return $false }
+    Say 'OK' ("更新安装完成 (结果码 {0})" -f $ir.ResultCode)
+    if ($ir.RebootRequired) { $script:NeedReboot = $true; Say 'WARN' '该更新要求重启系统后才生效。' }
+    return $true
+}
+
+function Wait-ForQnn([int]$Seconds) {
+    $end = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $end) {
+        $q = Get-QnnState
+        if ($q) { return $q }
+        Start-Sleep -Seconds 3
+    }
+    return $null
+}
+
+# ------------------------------------------------------------ 主流程
+$script:NeedReboot = $false
+Say 'STEP' ('npu-play 环境{0} (日志: {1})' -f $(if ($Install) { '安装' } else { '检查' }), $LogFile)
+
+# 1. 平台
+$arch  = Get-NativeArch
+$build = [Environment]::OSVersion.Version.Build
+Say 'INFO' ("系统: 架构={0}, Windows 构建号={1}" -f $arch, $build)
+if (-not $SkipPlatformCheck) {
+    if ($arch -ne 'ARM64') { Say 'FAIL' "npu-play 仅支持 Windows 11 ARM64 (骁龙 X), 当前为 $arch, 无法安装/运行。"; Finish 13 }
+    if ($build -lt 26100)  { Say 'FAIL' "需要 Windows 11 24H2 (构建 26100) 或更新, 当前构建 $build。请先升级系统。"; Finish 13 }
+}
+
+# 2. NPU 驱动 (只检查)
+if (-not $Fast) {
+    $drv = Get-NpuDriver
+    if ($drv) {
+        $dv = $null; [void][version]::TryParse($drv.DriverVersion, [ref]$dv)
+        if ($dv -and $dv -lt $MinNpuDriver) { Say 'WARN' ("NPU 驱动 {0} 版本 {1} 低于要求的 {2}, 请通过 Windows Update 或 Surface/OEM 官网更新驱动。" -f $drv.DeviceName, $drv.DriverVersion, $MinNpuDriver) }
+        else { Say 'OK' ("NPU 驱动: {0} {1}" -f $drv.DeviceName, $drv.DriverVersion) }
+    } else {
+        Say 'WARN' '没有检测到 Qualcomm Hexagon NPU 设备 (设备管理器 > 神经处理器)。QNN EP 无法工作, 请先安装/更新 NPU 驱动。'
+    }
+}
+
+# 3. 现状
+$war = Get-WarState
+$qnn = Get-QnnState
+if ($war) { Say 'OK' ("Windows App Runtime 2: {0} (含 onnxruntime.dll)" -f $war.Version) } else { Say 'WARN' '缺少: Windows App Runtime 2.x (ARM64)' }
+if ($qnn) { Say 'OK' ("Windows ML QNN EP: {0}" -f $qnn.Version) } else { Say 'WARN' ("缺少: Windows ML QNN EP ({0})" -f $QnnName) }
+
+if (-not $qnn) {
+    $alt = Get-QnnAlternatives
+    foreach ($a in $alt) {
+        $dll = Join-Path $a.InstallLocation $QnnRel
+        if (Test-Path -LiteralPath $dll) {
+            Say 'WARN' ("发现名字不同的 QNN EP 包 {0} {1}, npu-play 按固定包名查找所以不认它。" -f $a.Name, $a.Version)
+            if ($Install) {
+                [Environment]::SetEnvironmentVariable('NPU_PLAY_QNN_DLL', $dll, 'User')
+                $env:NPU_PLAY_QNN_DLL = $dll
+                Say 'OK' "已设置用户环境变量 NPU_PLAY_QNN_DLL = $dll (新开的程序生效)"
+                $qnn = $a
+            } else { Say 'INFO' "可加 -Install 自动设置 NPU_PLAY_QNN_DLL 指向: $dll" }
+        } else { Say 'INFO' ("相关包: {0} {1} (未找到 {2})" -f $a.Name, $a.Version, $QnnRel) }
+    }
+}
+
+if ($war -and $qnn) {
+    Say 'OK' '依赖组件齐全。'
+} elseif (-not $Install) {
+    Say 'WARN' '有组件缺失。运行 .\npu-play-setup.ps1 -Install 自动安装 (或在启动器里点「安装/修复环境」)。'
+    Finish 10
+} else {
+    # 4. 需要安装 -> 提权
+    if (-not (Test-Admin)) {
+        if ($Elevated) { Say 'FAIL' '提权后仍不是管理员, 放弃。'; Finish 14 }
+        Say 'STEP' '安装需要管理员权限, 请在弹出的 UAC 窗口中点「是」...'
+        $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',('"{0}"' -f $script:Self),'-Install','-Elevated','-LogFile',('"{0}"' -f $LogFile))
+        if ($Exe)  { $argList += @('-Exe', ('"{0}"' -f $Exe)) }
+        if ($Fast) { $argList += '-Fast' }
+        if ($SkipPlatformCheck) { $argList += '-SkipPlatformCheck' }
+        try { $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -PassThru }
+        catch { Say 'FAIL' ('未获得管理员权限: ' + $_.Exception.Message); Finish 14 }
+        # 提权进程的输出在日志里, 这里只把它回显到控制台并等待结束
+        $pos = (Get-Item -LiteralPath $LogFile).Length
+        while (-not $child.HasExited) {
+            Start-Sleep -Milliseconds 500
+            $len = (Get-Item -LiteralPath $LogFile).Length
+            if ($len -gt $pos) {
+                $fs = [IO.File]::Open($LogFile, 'Open', 'Read', 'ReadWrite'); [void]$fs.Seek($pos, 'Begin')
+                $txt = (New-Object IO.StreamReader($fs, $utf8)).ReadToEnd(); $pos = $fs.Position; $fs.Dispose()
+                Write-Host $txt -NoNewline
+            }
+        }
+        exit $child.ExitCode
+    }
+
+    # 已是管理员
+    if (-not $war) {
+        Install-War
+        $war = Get-WarState
+        if ($war) { Say 'OK' ("Windows App Runtime 2 已安装: {0}" -f $war.Version) } else { Say 'FAIL' 'Windows App Runtime 2 仍未检测到。' }
+    }
+    if (-not $qnn) {
+        try { $ok = Install-QnnViaWindowsUpdate } catch { $ok = $false; Say 'FAIL' ('Windows Update 调用失败: ' + $_.Exception.Message) }
+        if ($ok) {
+            Say 'STEP' '等待系统注册 QNN EP 包 (最多 90 秒) ...'
+            $qnn = Wait-ForQnn 90
+        }
+        if ($qnn) { Say 'OK' ("Windows ML QNN EP 已就绪: {0}" -f $qnn.Version) }
+        elseif ($script:NeedReboot) { Say 'WARN' '请重启系统后再运行本脚本或启动器确认。'; Finish 12 }
+        else {
+            Say 'FAIL' 'QNN EP 仍未安装成功。'
+            Say 'INFO' '备选办法: 1) 先更新系统并重启, 再运行本脚本  2) 更新 NPU 驱动  3) 把本日志发给我分析。'
+        }
+    }
+}
+
+# 5. 复核 + 可选 doctor
+$war = Get-WarState; $qnn = Get-QnnState
+if (-not ($war -and $qnn) -and -not $env:NPU_PLAY_QNN_DLL) {
+    Finish 11
+}
+if ($Exe -and (Test-Path -LiteralPath $Exe) -and -not $Fast) {
+    Say 'STEP' '运行 npu-play doctor 做最终验证 ...'
+    $ErrorActionPreference = 'Continue'
+    $out = & $Exe doctor 2>&1 | Out-String
+    $out.TrimEnd().Split("`n") | ForEach-Object { Say 'INFO' ($_.TrimEnd()) }
+    if ($out -match 'Overall Doctor Verdict:\s*READY') { Say 'OK' 'doctor 通过, 可以使用。' }
+    else { Say 'WARN' 'doctor 仍报告问题, 请查看上面的输出。'; Finish 11 }
+}
+if ($script:NeedReboot) { Finish 12 }
+Finish 0

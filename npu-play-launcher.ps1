@@ -1,0 +1,772 @@
+﻿<#
+  npu-play 快速启动器 (WinForms GUI, 深色主题 - 参考 QAI AppBuilder 配色)
+  由 npu-play-launcher.bat 调用。仅封装 npu-play.exe 的命令行, 不修改其本身。
+  配套脚本: npu-play-setup.ps1 (环境检查/安装)  npu-play-update.ps1 (检查更新/升级)
+  参数:
+    -SelfTest        构建界面并做自检后退出
+    -Screenshot <f>  构建界面, 截图保存为 PNG 后退出 (用于验证界面外观)
+#>
+param([switch]$SelfTest, [string]$Screenshot = '')
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+try {
+    Add-Type -Namespace NpuPlay -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr hwnd, int attr, ref int val, int size);
+'@
+    [void][NpuPlay.Native]::SetProcessDPIAware()
+} catch { }
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:Root      = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:DataDir   = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
+$script:Settings  = Join-Path $script:DataDir 'settings.json'
+$script:LogFile   = $null
+$script:LogPos    = 0
+$script:SetupPs1  = Join-Path $script:Root 'npu-play-setup.ps1'
+$script:UpdatePs1 = Join-Path $script:Root 'npu-play-update.ps1'
+$script:SetupProc = $null
+$script:AfterSetup = $null
+$script:UpProc    = $null     # 更新相关后台进程
+$script:UpKind    = ''        # check | launcher | npuplay
+$script:UpSilent  = $false
+$script:UpOut     = ''
+$script:UpLog     = ''
+$script:UpInfo    = $null
+$inv = [Globalization.CultureInfo]::InvariantCulture
+$script:Version = '0.0.0'
+try { $vf = Join-Path $script:Root 'VERSION'; if (Test-Path -LiteralPath $vf) { $script:Version = (Get-Content -LiteralPath $vf -Raw).Trim() } } catch { }
+
+# ---------------------------------------------------------------- 主题 (QAI AppBuilder 深青绿)
+function Hex([string]$h) { [Drawing.ColorTranslator]::FromHtml($h) }
+$T = @{
+    bg = Hex '#0b1210'; panel = Hex '#12201c'; input = Hex '#0c1512'; hover = Hex '#15241f'
+    line = Hex '#243832'; lineStrong = Hex '#355248'; text = Hex '#e8f2ec'; text2 = Hex '#c9d8cf'
+    muted = Hex '#8aa398'; faint = Hex '#5c7268'; accent = Hex '#1ec8a5'; accent2 = Hex '#0e9f82'
+    onAccent = Hex '#04140f'; pass = Hex '#3dd68c'; warn = Hex '#e6b84d'; fail = Hex '#ff6b6b'
+    run = Hex '#4db7ff'; codeBg = Hex '#0a100e'; danger = Hex '#7a2f2f'; dangerHover = Hex '#9a3b3b'
+}
+$script:PenLine = New-Object Drawing.Pen($T.line)
+$fontUi    = New-Object Drawing.Font('Segoe UI', 9)
+$fontBold  = New-Object Drawing.Font('Segoe UI Semibold', 9)
+$fontTitle = New-Object Drawing.Font('Segoe UI Semibold', 17)
+$fontMono  = New-Object Drawing.Font('Consolas', 9)
+
+# ---------------------------------------------------------------- helpers
+function Find-Exe {
+    $cands = @(
+        (Join-Path $script:Root 'npu-play.exe'),
+        (Join-Path $script:Root 'build\Release\npu-play.exe'),
+        (Join-Path $script:Root 'build\RelWithDebInfo\npu-play.exe'),
+        (Join-Path $script:Root 'bin\npu-play.exe')
+    )
+    foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { return $c } }
+    # 在 <启动器目录>\npu-play 下优先取版本号最高的 (升级功能并排安装的目录)
+    $inst = Join-Path $script:Root 'npu-play'
+    if (Test-Path -LiteralPath $inst) {
+        $f = Get-ChildItem -LiteralPath $inst -Filter 'npu-play.exe' -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+             Sort-Object { try { [version](([regex]::Match($_.DirectoryName, 'v(\d+(?:\.\d+){1,3})')).Groups[1].Value) } catch { [version]'0.0' } } -Descending |
+             Select-Object -First 1
+        if ($f) { return $f.FullName }
+    }
+    $f = Get-ChildItem -LiteralPath $script:Root -Filter 'npu-play.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+         Select-Object -First 1
+    if ($f) { return $f.FullName }
+    return ''
+}
+
+function Get-ProcName { [IO.Path]::GetFileNameWithoutExtension($txtExe.Text) }
+
+function Get-Running {
+    $n = Get-ProcName
+    if (-not $n) { return @() }
+    @(Get-Process -Name $n -ErrorAction SilentlyContinue)
+}
+
+function Append-Log([string]$text) {
+    if (-not $text) { return }
+    foreach ($part in ($text -split '(?<=\n)')) {
+        if ($part -eq '') { continue }
+        $col = $T.text2
+        if     ($part -match '(?i)失败|错误|error|fail|未找到|SKIPPED|无法|不匹配|不支持') { $col = $T.fail }
+        elseif ($part -match '(?i)警告|warn|提示|需要重启|缺少')                      { $col = $T.warn }
+        elseif ($part -match '(?i)通过|成功|就绪|READY|\bPASS\b|已找到|已更新|已安装|已是最新') { $col = $T.pass }
+        elseif ($part -match '^\s*>|^\s*\[STEP\]|^\s*==')                              { $col = $T.accent }
+        $txtLog.SelectionStart = $txtLog.TextLength
+        $txtLog.SelectionLength = 0
+        $txtLog.SelectionColor = $col
+        $txtLog.AppendText($part)
+    }
+    $txtLog.SelectionStart = $txtLog.TextLength
+    $txtLog.ScrollToCaret()
+}
+function Write-Log([string]$msg) { Append-Log ($msg + [Environment]::NewLine) }
+
+function Test-Exe {
+    if (-not $txtExe.Text -or -not (Test-Path -LiteralPath $txtExe.Text -PathType Leaf)) {
+        [void][Windows.Forms.MessageBox]::Show("找不到 npu-play.exe。`n可以:`n  · 点「浏览...」选择已有的 npu-play.exe`n  · 点「安装 npu-play」(版本与升级卡片) 自动下载最新版",
+            'npu-play 启动器', 'OK', 'Warning')
+        return $false
+    }
+    return $true
+}
+
+# 以隐藏窗口运行 exe, 输出重定向到日志文件, 由定时器读到界面里
+function Start-Job-Exe([string[]]$cliArgs) {
+    if (-not (Test-Exe)) { return $false }
+    $exe = $txtExe.Text
+    New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
+    $script:LogFile = Join-Path $script:DataDir ('run-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    $script:LogPos  = 0
+    $quoted = ($cliArgs | ForEach-Object { if ($_ -match '\s') { '"' + ($_ -replace '"','') + '"' } else { $_ } }) -join ' '
+    Write-Log ('> npu-play.exe ' + $quoted)
+    $cmd = '/s /c ""{0}" {1} > "{2}" 2>&1"' -f $exe, $quoted, $script:LogFile
+    try {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList $cmd -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden | Out-Null
+    } catch {
+        Write-Log ('启动失败: ' + $_.Exception.Message)
+        return $false
+    }
+    return $true
+}
+
+function Read-NewLog {
+    if (-not $script:LogFile -or -not (Test-Path -LiteralPath $script:LogFile)) { return }
+    try {
+        $fs = [IO.File]::Open($script:LogFile, 'Open', 'Read', 'ReadWrite')
+        try {
+            if ($fs.Length -le $script:LogPos) { return }
+            [void]$fs.Seek($script:LogPos, 'Begin')
+            $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+            $text = $sr.ReadToEnd()
+            $script:LogPos = $fs.Position
+            if ($text) { Append-Log $text }
+        } finally { $fs.Dispose() }
+    } catch { }
+}
+
+function Get-LogResult([string]$file) {
+    if ($file -and (Test-Path -LiteralPath $file)) {
+        $raw = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+        $m = [regex]::Match($raw, '\[RESULT\]\s+(\d+)\s*$')
+        if ($m.Success) { return [int]$m.Groups[1].Value }
+    }
+    return -1
+}
+
+# ---- 环境检查 / 安装 (npu-play-setup.ps1) ----
+function New-SetupLog {
+    New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
+    Join-Path $script:DataDir ('setup-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+}
+function Get-SetupArgs([string]$log, [bool]$install, [bool]$fast) {
+    $a = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',('"{0}"' -f $script:SetupPs1),'-LogFile',('"{0}"' -f $log))
+    if ($install) { $a += '-Install' }
+    if ($fast)    { $a += '-Fast' }
+    if ($txtExe.Text -and (Test-Path -LiteralPath $txtExe.Text)) { $a += @('-Exe', ('"{0}"' -f $txtExe.Text)) }
+    return $a
+}
+# 同步快速检查, 返回 setup 脚本的退出码 (0=就绪 10=缺组件 13=平台不支持)
+function Test-Environment {
+    if (-not (Test-Path -LiteralPath $script:SetupPs1)) { Write-Log '未找到 npu-play-setup.ps1, 跳过环境检查。'; return 0 }
+    $log = New-SetupLog
+    $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    try {
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList (Get-SetupArgs $log $false $true) -WindowStyle Hidden -PassThru -Wait
+    } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
+    $script:LogFile = $log; $script:LogPos = 0; Read-NewLog
+    return [int]$p.ExitCode
+}
+# 异步安装; 结束后执行 $then (可为 $null)
+function Start-EnvSetup([scriptblock]$then) {
+    if (-not (Test-Path -LiteralPath $script:SetupPs1)) { Write-Log '未找到 npu-play-setup.ps1。'; return }
+    $log = New-SetupLog
+    $script:LogFile = $log; $script:LogPos = 0
+    Write-Log '开始安装/修复环境 (会弹出管理员权限 UAC 提示, Windows Update 可能耗时数分钟)...'
+    $script:SetupProc  = Start-Process -FilePath 'powershell.exe' -ArgumentList (Get-SetupArgs $log $true $false) -WindowStyle Hidden -PassThru
+    $script:AfterSetup = $then
+    Update-State
+}
+function Invoke-WithEnvCheck([scriptblock]$action) {
+    if (-not $chkAutoEnv.Checked) { & $action; return }
+    $code = Test-Environment
+    switch ($code) {
+        0  { & $action }
+        13 { Write-Log '提示: 环境检查判定本机不是受支持的平台 (需要 Windows 11 ARM64), 仍按你的操作继续。'; & $action }
+        default {
+            $r = [Windows.Forms.MessageBox]::Show("环境检查发现缺少运行依赖 (Windows App Runtime 2 / QNN 执行提供程序, 退出码 $code)。`n是否现在自动安装?(需要管理员权限)`n`n是 = 自动安装后继续`n否 = 不安装, 直接继续`n取消 = 放弃本次操作",
+                'npu-play 启动器', 'YesNoCancel', 'Question')
+            if ($r -eq 'Yes') { Start-EnvSetup $action }
+            elseif ($r -eq 'No') { & $action }
+        }
+    }
+}
+function Complete-EnvSetup {
+    Read-NewLog
+    $code = Get-LogResult $script:LogFile
+    $then = $script:AfterSetup
+    $script:SetupProc = $null; $script:AfterSetup = $null
+    switch ($code) {
+        0  { Write-Log '== 环境就绪 =='; if ($then) { & $then } }
+        12 { Write-Log '== 安装完成, 但需要重启系统后才生效 ==' }
+        default {
+            Write-Log "== 环境安装未完成 (退出码 $code), 详情见上方输出 =="
+            if ($then -and ([Windows.Forms.MessageBox]::Show('环境未能安装完整, 仍要继续执行刚才的操作吗?','npu-play 启动器','YesNo','Warning') -eq 'Yes')) { & $then }
+        }
+    }
+    Update-State
+}
+
+# ---- 检查更新 / 升级 (npu-play-update.ps1) ----
+function Start-UpdateProc([string]$kind, [bool]$silent) {
+    if ($script:UpProc) { return $false }
+    if (-not (Test-Path -LiteralPath $script:UpdatePs1)) { if (-not $silent) { Write-Log '未找到 npu-play-update.ps1。' }; return $false }
+    New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $script:UpLog = Join-Path $script:DataDir "update-$stamp.log"
+    $script:UpOut = Join-Path $script:DataDir "update-$stamp.json"
+    $action = switch ($kind) { 'check' { 'Check' } 'launcher' { 'Launcher' } 'npuplay' { 'NpuPlay' } }
+    $a = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',('"{0}"' -f $script:UpdatePs1),
+           '-Action',$action,'-Root',('"{0}"' -f $script:Root),'-LogFile',('"{0}"' -f $script:UpLog),'-OutFile',('"{0}"' -f $script:UpOut))
+    if ($txtExe.Text) { $a += @('-Exe', ('"{0}"' -f $txtExe.Text)) }
+    if ($kind -eq 'npuplay') { $a += @('-InstallDir', ('"{0}"' -f (Join-Path $script:Root 'npu-play'))) }
+    $script:UpKind = $kind; $script:UpSilent = $silent
+    if (-not $silent) { $script:LogFile = $script:UpLog; $script:LogPos = 0 }
+    $script:UpProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -PassThru
+    Set-UpdateBusyText
+    Update-State
+    return $true
+}
+function Set-UpdateBusyText {
+    if ($script:UpKind -eq 'check') { $lblVerL.Text = '正在检查更新...'; $lblVerN.Text = '正在检查更新...'; $lblVerL.ForeColor = $T.muted; $lblVerN.ForeColor = $T.muted }
+    elseif ($script:UpKind -eq 'launcher') { $lblVerL.Text = '正在下载启动器更新...'; $lblVerL.ForeColor = $T.run }
+    elseif ($script:UpKind -eq 'npuplay')  { $lblVerN.Text = '正在下载并安装 npu-play...'; $lblVerN.ForeColor = $T.run }
+}
+function Show-UpdateInfo($info, [bool]$silent) {
+    $script:UpInfo = $info
+    $L = $info.launcher; $N = $info.npuplay
+    # 启动器
+    $btnUpL.Enabled = $false
+    if ($L.error -and -not $L.latest) {
+        $lblVerL.Text = ('启动器  v{0}   (检查失败: {1})' -f $L.current, ([string]$L.error).Substring(0, [math]::Min(70, ([string]$L.error).Length))); $lblVerL.ForeColor = $T.faint
+    } elseif ($L.available) {
+        $lblVerL.Text = ('启动器  v{0}  →  v{1}  可更新' -f $L.current, $L.latest); $lblVerL.ForeColor = $T.warn; $btnUpL.Enabled = $true
+    } else {
+        $lblVerL.Text = ('启动器  v{0}  已是最新' -f $L.current); $lblVerL.ForeColor = $T.pass
+    }
+    # npu-play
+    $btnUpN.Enabled = $false
+    if ($N.error -and -not $N.latest) {
+        $lblVerN.Text = ('npu-play  {0}   (检查失败: {1})' -f $(if ($N.installed) { 'v' + $N.current } else { '未安装' }), ([string]$N.error).Substring(0, [math]::Min(70, ([string]$N.error).Length))); $lblVerN.ForeColor = $T.faint
+        $btnUpN.Text = '安装 npu-play'
+    } elseif (-not $N.installed) {
+        $lblVerN.Text = ('npu-play  未找到    最新 v{0}' -f $N.latest); $lblVerN.ForeColor = $T.warn
+        $btnUpN.Text = '安装 npu-play'; $btnUpN.Enabled = $true
+    } elseif ($N.available) {
+        $cur = if ($N.current) { 'v' + $N.current } else { '版本未知' }
+        $lblVerN.Text = ('npu-play  {0}  →  v{1}  可更新' -f $cur, $N.latest); $lblVerN.ForeColor = $T.warn
+        $btnUpN.Text = '升级 npu-play'; $btnUpN.Enabled = $true
+    } else {
+        $cur = if ($N.current) { 'v' + $N.current } else { '版本未知' }
+        $lblVerN.Text = ('npu-play  {0}  已是最新 (上游最新 v{1})' -f $cur, $N.latest); $lblVerN.ForeColor = $T.pass
+        $btnUpN.Text = '升级 npu-play'
+    }
+    $any = ($L.available -or $N.available)
+    $lblBadge.Text = if ($any) { '● 有可用更新' } else { '' }
+    if (-not $silent) {
+        Write-Log ('== 启动器: 当前 v{0}, 最新 {1}{2}' -f $L.current, $(if ($L.latest) { 'v' + $L.latest } else { '未知' }), $(if ($L.available) { ' (可更新)' } else { '' }))
+        Write-Log ('== npu-play: 当前 {0}, 最新 {1}{2}' -f $(if ($N.current) { 'v' + $N.current } else { '未知/未安装' }), $(if ($N.latest) { 'v' + $N.latest } else { '未知' }), $(if ($N.available) { ' (可更新)' } else { '' }))
+        if ($L.error -and $L.latest -eq '') { Write-Log ('提示: 启动器更新源不可达: ' + $L.error) }
+    }
+    Update-State
+}
+function Complete-UpdateProc {
+    $kind = $script:UpKind; $silent = $script:UpSilent
+    $log = $script:UpLog; $out = $script:UpOut
+    if (-not $silent) { Read-NewLog }
+    $code = Get-LogResult $log
+    $script:UpProc = $null; $script:UpKind = ''
+    switch ($kind) {
+        'check' {
+            if ($out -and (Test-Path -LiteralPath $out)) {
+                try { Show-UpdateInfo (Get-Content -LiteralPath $out -Raw -Encoding UTF8 | ConvertFrom-Json) $silent } catch { if (-not $silent) { Write-Log ('解析更新结果失败: ' + $_.Exception.Message) } }
+            } else {
+                $lblVerL.Text = '启动器  v' + $script:Version + '   (检查更新失败, 网络不可达?)'; $lblVerL.ForeColor = $T.faint
+                $lblVerN.Text = 'npu-play  (检查更新失败)'; $lblVerN.ForeColor = $T.faint
+                if (-not $silent) { Write-Log '检查更新失败, 详情见上方输出。' }
+            }
+        }
+        'launcher' {
+            $st = ''
+            if (Test-Path -LiteralPath $log) { $m = [regex]::Match((Get-Content -LiteralPath $log -Raw -Encoding UTF8), '\[STAGED\]\s+(.+)'); if ($m.Success) { $st = $m.Groups[1].Value.Trim() } }
+            if ($code -eq 0 -and $st -and (Test-Path -LiteralPath $st)) {
+                $r = [Windows.Forms.MessageBox]::Show("新版启动器已下载完成。`n点「是」将关闭本窗口, 完成替换后自动重新打开。", 'npu-play 启动器', 'YesNo', 'Question')
+                if ($r -eq 'Yes') {
+                    $helper = Join-Path $st 'npu-play-update.ps1'
+                    $ap = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',('"{0}"' -f $helper),'-Action','Apply',
+                            '-Root',('"{0}"' -f $script:Root),'-Staging',('"{0}"' -f $st),'-WaitPid',[string]$PID,'-Relaunch',
+                            '-LogFile',('"{0}"' -f (Join-Path $script:DataDir 'apply-update.log')))
+                    Start-Process -FilePath 'powershell.exe' -ArgumentList $ap -WindowStyle Hidden | Out-Null
+                    $script:ClosingForUpdate = $true
+                    $form.Close(); return
+                }
+            } elseif ($code -eq 2) { Write-Log '启动器已是最新版本。' }
+            else { Write-Log '== 启动器升级失败, 详情见上方输出 ==' }
+            if ($script:UpInfo) { Show-UpdateInfo $script:UpInfo $true }
+        }
+        'npuplay' {
+            $ins = ''
+            if (Test-Path -LiteralPath $log) { $m = [regex]::Match((Get-Content -LiteralPath $log -Raw -Encoding UTF8), '\[INSTALLED\]\s+(.+)'); if ($m.Success) { $ins = $m.Groups[1].Value.Trim() } }
+            if ($code -eq 0 -and $ins -and (Test-Path -LiteralPath $ins)) {
+                $txtExe.Text = $ins; Save-Settings
+                Write-Log "== npu-play 已安装并切换到: $ins =="
+                Write-Log '提示: 建议接着点「安装/修复环境」或「环境检测」确认新版可运行。'
+                [void](Start-UpdateProc 'check' $true)
+            } else { Write-Log '== npu-play 升级/安装失败, 详情见上方输出 =='; if ($script:UpInfo) { Show-UpdateInfo $script:UpInfo $true } }
+        }
+    }
+    Update-State
+}
+
+function Get-CommonArgs {
+    $a = New-Object System.Collections.Generic.List[string]
+    $a.Add('--preset'); $a.Add([string]$cmbPreset.SelectedItem)
+    $a.Add('--rcas');   $a.Add(([decimal]$numRcas.Value).ToString('0.00', $inv))
+    $a.Add('--fit');    $a.Add([string]$cmbFit.SelectedItem)
+    if ($chkTemporal.Checked) { $a.Add('--temporal') } else { $a.Add('--no-temporal') }
+    if ($chkExclude.Checked)  { $a.Add('--exclude-capture') }
+    if ($chkNoHud.Checked)    { $a.Add('--no-hud') }
+    if ($chkCompare.Checked)  { $a.Add('--compare') }
+    return ,$a.ToArray()
+}
+
+function Refresh-Windows {
+    $cur = $cmbWin.Text
+    $cmbWin.Items.Clear()
+    Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } |
+        Where-Object { $_.ProcessName -notin @('npu-play-launcher','explorer','ApplicationFrameHost','TextInputHost','SystemSettings') } |
+        ForEach-Object { $_.MainWindowTitle } | Sort-Object -Unique |
+        ForEach-Object { [void]$cmbWin.Items.Add($_) }
+    $cmbWin.Text = $cur
+    Write-Log ('已刷新窗口列表: {0} 个' -f $cmbWin.Items.Count)
+}
+
+function Update-State {
+    $run = Get-Running
+    $isRun = ($run.Count -gt 0)
+    $busy  = ($null -ne $script:SetupProc)
+    $upBusy = ($null -ne $script:UpProc)
+    $btnDaemon.Enabled = -not $isRun -and -not $busy
+    $btnScale.Enabled  = -not $isRun -and -not $busy
+    $btnDoctor.Enabled = -not $busy
+    $btnPrep.Enabled   = -not $busy
+    $btnSetup.Enabled  = -not $busy
+    $btnEnvChk.Enabled = -not $busy
+    $btnStop.Enabled   = $isRun
+    $btnChkUp.Enabled  = -not $upBusy
+    if ($upBusy) { $btnUpL.Enabled = $false; $btnUpN.Enabled = $false }
+    elseif ($script:UpInfo) {
+        $btnUpL.Enabled = [bool]$script:UpInfo.launcher.available
+        $btnUpN.Enabled = [bool]($script:UpInfo.npuplay.available -or (-not $script:UpInfo.npuplay.installed -and $script:UpInfo.npuplay.latest))
+    }
+    if ($busy)      { $lblState.Text = '正在安装/修复环境, 请稍候...'; $lblState.ForeColor = $T.run }
+    elseif ($upBusy -and $script:UpKind -ne 'check') { $lblState.Text = '正在下载更新, 请稍候...'; $lblState.ForeColor = $T.run }
+    elseif ($isRun) { $lblState.Text = ('● 运行中 (PID {0})  Ctrl+Alt+S 缩放 / Ctrl+Alt+Esc 退出' -f $run[0].Id); $lblState.ForeColor = $T.pass }
+    else            { $lblState.Text = '○ 未运行'; $lblState.ForeColor = $T.muted }
+}
+
+function Save-Settings {
+    try {
+        New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
+        [pscustomobject]@{
+            exe = $txtExe.Text; preset = [string]$cmbPreset.SelectedItem; rcas = [double]$numRcas.Value
+            fit = [string]$cmbFit.SelectedItem; temporal = $chkTemporal.Checked; exclude = $chkExclude.Checked
+            nohud = $chkNoHud.Checked; compare = $chkCompare.Checked; window = $cmbWin.Text
+            res = $txtRes.Text; verbose = $chkVerbose.Checked; autoenv = $chkAutoEnv.Checked
+            autoupdate = $chkAutoUpd.Checked
+        } | ConvertTo-Json | Set-Content -LiteralPath $script:Settings -Encoding UTF8
+    } catch { }
+}
+
+# ---------------------------------------------------------------- UI 控件样式
+function Set-BtnStyle($b) {
+    $k = [string]$b.Tag
+    $f = $b.FlatAppearance
+    $b.FlatStyle = 'Flat'; $b.Cursor = [Windows.Forms.Cursors]::Hand; $b.Font = $fontUi
+    if (-not $b.Enabled) {
+        $b.BackColor = $T.panel; $b.ForeColor = $T.faint; $f.BorderColor = $T.line
+        $f.MouseOverBackColor = $T.panel; $f.MouseDownBackColor = $T.panel; $b.Cursor = [Windows.Forms.Cursors]::Default
+        return
+    }
+    switch ($k) {
+        'primary' { $b.BackColor = $T.accent; $b.ForeColor = $T.onAccent; $f.BorderColor = $T.accent; $f.MouseOverBackColor = $T.accent2; $f.MouseDownBackColor = $T.accent2; $b.Font = $fontBold }
+        'danger'  { $b.BackColor = $T.danger; $b.ForeColor = $T.text; $f.BorderColor = $T.danger; $f.MouseOverBackColor = $T.dangerHover; $f.MouseDownBackColor = $T.dangerHover }
+        default   { $b.BackColor = $T.hover; $b.ForeColor = $T.text; $f.BorderColor = $T.lineStrong; $f.MouseOverBackColor = $T.line; $f.MouseDownBackColor = $T.lineStrong }
+    }
+    $f.BorderSize = 1
+}
+function New-Ctl($type, $text, $x, $y, $w, $h) {
+    $c = New-Object $type
+    if ($text -ne $null -and $type -notmatch 'ComboBox|NumericUpDown') { $c.Text = $text }
+    $c.Location = New-Object Drawing.Point($x, $y)
+    $c.Size = New-Object Drawing.Size($w, $h)
+    return $c
+}
+function New-Btn($text, $x, $y, $w, $h, [string]$kind = 'secondary') {
+    $b = New-Ctl Windows.Forms.Button $text $x $y $w $h
+    $b.Tag = $kind
+    $b.UseVisualStyleBackColor = $false
+    Set-BtnStyle $b
+    $b.Add_EnabledChanged({ param($s, $e) Set-BtnStyle $s })
+    return $b
+}
+function New-Label($text, $x, $y, $w, $h, $color = $null) {
+    $l = New-Ctl Windows.Forms.Label $text $x $y $w $h
+    $l.TextAlign = 'MiddleLeft'
+    $l.ForeColor = if ($color) { $color } else { $T.text2 }
+    return $l
+}
+function Style-Input($c) {
+    $c.BackColor = $T.input; $c.ForeColor = $T.text; $c.Font = $fontUi
+    if ($c -is [Windows.Forms.TextBox]) { $c.BorderStyle = 'FixedSingle' }
+    if ($c -is [Windows.Forms.ComboBox]) { $c.FlatStyle = 'Flat' }
+    return $c
+}
+function Style-Check($c) {
+    $c.ForeColor = $T.text2; $c.FlatStyle = 'Flat'; $c.Font = $fontUi
+    $c.FlatAppearance.BorderColor = $T.lineStrong; $c.FlatAppearance.CheckedBackColor = $T.accent
+    $c.FlatAppearance.MouseOverBackColor = $T.hover
+    $c.BackColor = [Drawing.Color]::Transparent
+    return $c
+}
+function New-Card([string]$title, $y, $h) {
+    $p = New-Object Windows.Forms.Panel
+    $p.Location = New-Object Drawing.Point(16, $y)
+    $p.Size = New-Object Drawing.Size(788, $h)
+    $p.Anchor = 'Top,Left,Right'
+    $p.BackColor = $T.panel
+    $p.Add_Paint({ param($s, $e) $e.Graphics.DrawRectangle($script:PenLine, 0, 0, $s.Width - 1, $s.Height - 1) })
+    $t = New-Label $title 14 6 300 22 $T.accent
+    $t.Font = $fontBold
+    $p.Controls.Add($t)
+    return $p
+}
+
+# ---------------------------------------------------------------- UI
+$form = New-Object Windows.Forms.Form
+$form.Text = 'npu-play 快速启动器'
+$form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+$form.AutoScaleMode = 'Dpi'
+$form.ClientSize = New-Object Drawing.Size(820, 760)
+$form.MinimumSize = New-Object Drawing.Size(836, 560)
+$form.StartPosition = 'CenterScreen'
+$form.Font = $fontUi
+$form.BackColor = $T.bg
+$form.ForeColor = $T.text
+$wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+if ($form.Height -gt $wa.Height) { $form.Height = $wa.Height - 20 }
+
+# --- 页头
+$header = New-Object Windows.Forms.Panel
+$header.Size = New-Object Drawing.Size(820, 66); $header.Dock = 'Top'; $header.BackColor = $T.panel
+$header.Add_Paint({ param($s, $e)
+    $br = New-Object Drawing.SolidBrush($T.accent); $e.Graphics.FillRectangle($br, 0, $s.Height - 2, $s.Width, 2); $br.Dispose() })
+$lblTitle = New-Label 'NPU Play' 16 8 200 34 $T.accent; $lblTitle.Font = $fontTitle
+$lblSub = New-Label '骁龙 X · Hexagon NPU 游戏超分 · 快速启动器' 18 40 400 20 $T.muted
+$lblState = New-Label '' 360 10 440 22 $T.muted; $lblState.TextAlign = 'MiddleRight'; $lblState.Anchor = 'Top,Right'
+$lblBadge = New-Label '' 460 36 340 22 $T.warn; $lblBadge.TextAlign = 'MiddleRight'; $lblBadge.Anchor = 'Top,Right'; $lblBadge.Cursor = [Windows.Forms.Cursors]::Hand
+$lblBadge.Font = $fontBold
+$header.Controls.AddRange(@($lblTitle, $lblSub, $lblState, $lblBadge))
+
+# --- 底部日志
+$logPanel = New-Object Windows.Forms.Panel
+$logPanel.Size = New-Object Drawing.Size(820, 130); $logPanel.Dock = 'Bottom'; $logPanel.BackColor = $T.bg
+$logPanel.Padding = New-Object Windows.Forms.Padding(16, 6, 16, 14)
+$txtLog = New-Object Windows.Forms.RichTextBox
+$txtLog.Dock = 'Fill'; $txtLog.ReadOnly = $true; $txtLog.BorderStyle = 'FixedSingle'
+$txtLog.BackColor = $T.codeBg; $txtLog.ForeColor = $T.text2; $txtLog.Font = $fontMono; $txtLog.DetectUrls = $false
+$txtLog.ScrollBars = 'Vertical'; $txtLog.WordWrap = $true
+$logPanel.Controls.Add($txtLog)
+
+# --- 中部可滚动区
+$body = New-Object Windows.Forms.Panel
+$body.Size = New-Object Drawing.Size(820, 540); $body.Dock = 'Fill'; $body.AutoScroll = $true; $body.BackColor = $T.bg
+
+# 卡片1: 程序
+$cardExe = New-Card '程序' 12 90
+$txtExe = Style-Input (New-Ctl Windows.Forms.TextBox '' 14 34 520 24); $txtExe.Anchor = 'Top,Left,Right'
+$btnBrowse = New-Btn '浏览...' 546 31 100 28; $btnBrowse.Anchor = 'Top,Right'
+$btnFind   = New-Btn '自动查找' 654 31 120 28; $btnFind.Anchor = 'Top,Right'
+$lblEnv = New-Label '' 14 62 760 22 $T.muted; $lblEnv.Anchor = 'Top,Left,Right'
+$cardExe.Controls.AddRange(@($txtExe, $btnBrowse, $btnFind, $lblEnv))
+
+# 卡片2: 缩放参数
+$cardOpt = New-Card '缩放参数' 110 98
+$cardOpt.Controls.Add((New-Label '预设' 14 34 44 24))
+$cmbPreset = Style-Input (New-Ctl Windows.Forms.ComboBox $null 60 35 140 24); $cmbPreset.DropDownStyle = 'DropDownList'
+[void]$cmbPreset.Items.AddRange(@('npu-sharp','npu-quality','npu-anime','gpu-sgsr','gpu-bicubic')); $cmbPreset.SelectedIndex = 0
+$cardOpt.Controls.Add($cmbPreset)
+$cardOpt.Controls.Add((New-Label '锐化 RCAS' 222 34 76 24))
+$numRcas = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 300 35 76 24)
+$numRcas.Minimum = 0; $numRcas.Maximum = 1; $numRcas.DecimalPlaces = 2; $numRcas.Increment = 0.05; $numRcas.Value = 0.35
+$cardOpt.Controls.Add($numRcas)
+$cardOpt.Controls.Add((New-Label '适配' 400 34 40 24))
+$cmbFit = Style-Input (New-Ctl Windows.Forms.ComboBox $null 442 35 120 24); $cmbFit.DropDownStyle = 'DropDownList'
+[void]$cmbFit.Items.AddRange(@('aspect','integer','fill')); $cmbFit.SelectedIndex = 0
+$cardOpt.Controls.Add($cmbFit)
+$chkTemporal = Style-Check (New-Ctl Windows.Forms.CheckBox '时域抗闪烁' 14 66 118 24)
+$chkExclude  = Style-Check (New-Ctl Windows.Forms.CheckBox '录屏中隐藏覆盖层' 140 66 160 24)
+$chkNoHud    = Style-Check (New-Ctl Windows.Forms.CheckBox '隐藏 HUD' 308 66 100 24)
+$chkCompare  = Style-Check (New-Ctl Windows.Forms.CheckBox '启动即分屏对比' 416 66 140 24)
+$cardOpt.Controls.AddRange(@($chkTemporal, $chkExclude, $chkNoHud, $chkCompare))
+
+# 卡片3: 启动
+$cardRun = New-Card '启动' 216 104
+$cardRun.Controls.Add((New-Label '目标窗口' 14 34 64 24))
+$cmbWin = Style-Input (New-Ctl Windows.Forms.ComboBox $null 80 35 566 24); $cmbWin.DropDownStyle = 'DropDown'; $cmbWin.Anchor = 'Top,Left,Right'
+$btnRefresh = New-Btn '刷新' 654 31 120 28; $btnRefresh.Anchor = 'Top,Right'
+$btnDaemon = New-Btn '启动热键守护' 14 66 160 30 'primary'
+$btnScale  = New-Btn '缩放上方选中窗口' 182 66 160 30
+$btnStop   = New-Btn '停止 npu-play' 350 66 130 30 'danger'
+$chkAutoEnv = Style-Check (New-Ctl Windows.Forms.CheckBox '运行前自动检查/安装环境' 500 69 270 24); $chkAutoEnv.Checked = $true
+$cardRun.Controls.AddRange(@($cmbWin, $btnRefresh, $btnDaemon, $btnScale, $btnStop, $chkAutoEnv))
+
+# 卡片4: 工具与环境
+$cardTool = New-Card '工具与环境' 328 104
+$btnDoctor  = New-Btn '环境检测 (doctor)' 14 34 150 30
+$btnPrep    = New-Btn '预编译模型缓存' 172 34 140 30
+$cardTool.Controls.Add((New-Label '分辨率' 326 34 52 30))
+$txtRes = Style-Input (New-Ctl Windows.Forms.TextBox '720p,900p' 380 37 120 24)
+$chkVerbose = Style-Check (New-Ctl Windows.Forms.CheckBox '详细输出' 516 37 100 24)
+$btnList    = New-Btn '列出可抓取窗口' 14 68 140 28
+$btnCfg     = New-Btn '打开配置' 162 68 100 28
+$btnLog     = New-Btn '运行日志' 270 68 100 28
+$btnDir     = New-Btn '程序目录' 378 68 100 28
+$btnSetup   = New-Btn '安装/修复环境' 486 68 150 28 'primary'
+$btnEnvChk  = New-Btn '仅检查环境' 640 68 118 28
+$cardTool.Controls.AddRange(@($btnDoctor, $btnPrep, $txtRes, $chkVerbose, $btnList, $btnCfg, $btnLog, $btnDir, $btnSetup, $btnEnvChk))
+
+# 卡片5: 版本与升级
+$cardVer = New-Card '版本与升级' 440 106
+$chkAutoUpd = Style-Check (New-Ctl Windows.Forms.CheckBox '启动时自动检查更新' 480 6 170 22); $chkAutoUpd.Checked = $true; $chkAutoUpd.Anchor = 'Top,Right'
+$btnChkUp = New-Btn '检查更新' 662 4 112 26; $btnChkUp.Anchor = 'Top,Right'
+$lblVerL = New-Label ('启动器  v' + $script:Version) 14 36 540 26 $T.text2
+$lblVerN = New-Label 'npu-play' 14 68 540 26 $T.text2
+$lblVerL.Anchor = 'Top,Left,Right'; $lblVerN.Anchor = 'Top,Left,Right'
+$btnUpL = New-Btn '升级启动器' 654 35 120 28 'primary'; $btnUpL.Anchor = 'Top,Right'; $btnUpL.Enabled = $false
+$btnUpN = New-Btn '升级 npu-play' 654 67 120 28 'primary'; $btnUpN.Anchor = 'Top,Right'; $btnUpN.Enabled = $false
+$cardVer.Controls.AddRange(@($chkAutoUpd, $btnChkUp, $lblVerL, $lblVerN, $btnUpL, $btnUpN))
+
+$body.Controls.AddRange(@($cardExe, $cardOpt, $cardRun, $cardTool, $cardVer))
+# 末尾留白, 使滚动区底部不贴边
+$spacer = New-Object Windows.Forms.Label; $spacer.Location = New-Object Drawing.Point(16, 546); $spacer.Size = New-Object Drawing.Size(1, 8); $body.Controls.Add($spacer)
+
+# 停靠顺序: 先 Fill, 再 Bottom, 最后 Top
+$form.Controls.Add($body)
+$form.Controls.Add($logPanel)
+$form.Controls.Add($header)
+
+# ---------------------------------------------------------------- 初始状态
+$exeFromSettings = ''
+if (Test-Path -LiteralPath $script:Settings) {
+    try {
+        $s = Get-Content -LiteralPath $script:Settings -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($s.preset -and $cmbPreset.Items.Contains($s.preset)) { $cmbPreset.SelectedItem = $s.preset }
+        if ($s.fit -and $cmbFit.Items.Contains($s.fit)) { $cmbFit.SelectedItem = $s.fit }
+        if ($null -ne $s.rcas) { $numRcas.Value = [decimal][math]::Min(1.0, [math]::Max(0.0, [double]$s.rcas)) }
+        $chkTemporal.Checked = [bool]$s.temporal; $chkExclude.Checked = [bool]$s.exclude
+        $chkNoHud.Checked = [bool]$s.nohud; $chkCompare.Checked = [bool]$s.compare
+        if ($s.window) { $cmbWin.Text = [string]$s.window }
+        if ($s.res) { $txtRes.Text = [string]$s.res }
+        $chkVerbose.Checked = [bool]$s.verbose
+        if ($null -ne $s.autoenv) { $chkAutoEnv.Checked = [bool]$s.autoenv }
+        if ($null -ne $s.autoupdate) { $chkAutoUpd.Checked = [bool]$s.autoupdate }
+        $exeFromSettings = [string]$s.exe
+    } catch { }
+}
+if ($exeFromSettings -and (Test-Path -LiteralPath $exeFromSettings -PathType Leaf)) { $txtExe.Text = $exeFromSettings }
+else { $txtExe.Text = Find-Exe }
+
+try {
+    $arch = [string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+} catch { $arch = $env:PROCESSOR_ARCHITECTURE }
+if ($arch -eq 'Arm64' -or $arch -eq 'ARM64') {
+    $lblEnv.Text = '系统架构: ARM64 (满足要求)。首次使用请先点「环境检测」。'; $lblEnv.ForeColor = $T.pass
+} else {
+    $lblEnv.Text = "警告: 当前系统架构为 $arch, npu-play 仅支持 Windows 11 ARM64 + 骁龙 X (Hexagon NPU), 在本机无法运行。"
+    $lblEnv.ForeColor = $T.warn
+}
+if (-not $txtExe.Text) { Write-Log '未找到 npu-play.exe: 点「浏览...」选择, 或点下方「安装 npu-play」自动下载最新版。' }
+
+# ---------------------------------------------------------------- 事件
+$btnBrowse.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Filter = 'npu-play.exe|npu-play.exe|可执行文件|*.exe'
+    if ($dlg.ShowDialog() -eq 'OK') { $txtExe.Text = $dlg.FileName; Update-State }
+})
+$btnFind.Add_Click({
+    $p = Find-Exe
+    if ($p) { $txtExe.Text = $p; Write-Log "已找到: $p" } else { Write-Log '未找到 npu-play.exe。' }
+    Update-State
+})
+$btnRefresh.Add_Click({ Refresh-Windows })
+$btnDaemon.Add_Click({
+    Save-Settings
+    Invoke-WithEnvCheck { [void](Start-Job-Exe (Get-CommonArgs)) }
+})
+$btnScale.Add_Click({
+    $t = $cmbWin.Text.Trim()
+    if (-not $t) { [void][Windows.Forms.MessageBox]::Show('请先在「目标窗口」里选择或输入游戏窗口标题(先启动游戏并点「刷新」)。','npu-play 启动器','OK','Information'); return }
+    Save-Settings
+    $a = @('scale','--window',$t) + (Get-CommonArgs)
+    Invoke-WithEnvCheck { [void](Start-Job-Exe $a) }.GetNewClosure()
+})
+$btnStop.Add_Click({
+    foreach ($p in (Get-Running)) { try { Stop-Process -Id $p.Id -Force; Write-Log "已结束进程 PID $($p.Id)" } catch { Write-Log $_.Exception.Message } }
+    Start-Sleep -Milliseconds 300; Update-State
+})
+$btnDoctor.Add_Click({
+    $a = @('doctor'); if ($chkVerbose.Checked) { $a += '--verbose' }
+    Invoke-WithEnvCheck { [void](Start-Job-Exe $a) }.GetNewClosure()
+})
+$btnPrep.Add_Click({
+    $r = $txtRes.Text.Trim(); if (-not $r) { $r = '720p,900p' }
+    $a = @('prepare-models','--res',$r); if ($chkVerbose.Checked) { $a += '--verbose' }
+    Write-Log '预编译可能需要几十秒到数分钟, 请耐心等待输出...'
+    Invoke-WithEnvCheck { [void](Start-Job-Exe $a) }.GetNewClosure()
+})
+$btnSetup.Add_Click({
+    $a = @('doctor'); if ($chkVerbose.Checked) { $a += '--verbose' }
+    Start-EnvSetup ({ [void](Start-Job-Exe $a) }.GetNewClosure())
+})
+$btnEnvChk.Add_Click({
+    $code = Test-Environment
+    $msg = switch ($code) { 0 {'环境就绪'} 10 {'缺少组件 (可点「安装/修复环境」)'} 13 {'平台不支持 (需 Windows 11 ARM64)'} default {"退出码 $code"} }
+    Write-Log "== 检查结果: $msg =="
+})
+$btnList.Add_Click({ [void](Start-Job-Exe @('list-windows')) })
+$btnCfg.Add_Click({
+    $c = $null
+    if ($txtExe.Text) { $c = Join-Path (Split-Path -Parent $txtExe.Text) 'config.toml' }
+    if (-not ($c -and (Test-Path -LiteralPath $c))) { $c = Join-Path $script:Root 'config.toml' }
+    if (Test-Path -LiteralPath $c) { Start-Process notepad.exe -ArgumentList ('"{0}"' -f $c) } else { Write-Log '未找到 config.toml。' }
+})
+$btnLog.Add_Click({
+    $d = Join-Path $env:LOCALAPPDATA 'npu-play'
+    $f = Join-Path $d 'npu-play.log'
+    if (Test-Path -LiteralPath $f) { Start-Process notepad.exe -ArgumentList ('"{0}"' -f $f) }
+    elseif (Test-Path -LiteralPath $d) { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $d) }
+    else { Write-Log "日志尚未生成: $f" }
+})
+$btnDir.Add_Click({
+    if ($txtExe.Text -and (Test-Path -LiteralPath $txtExe.Text)) { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $txtExe.Text) }
+    else { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $script:Root) }
+})
+# --- 更新
+$btnChkUp.Add_Click({ if (-not (Start-UpdateProc 'check' $false)) { } })
+$btnUpL.Add_Click({
+    $L = $script:UpInfo.launcher
+    if ([Windows.Forms.MessageBox]::Show(("启动器 v{0} → v{1}`n来源: {2}`n`n{3}`n`n现在下载并升级吗?" -f $L.current, $L.latest, $L.source, $L.notes), 'npu-play 启动器', 'YesNo', 'Question') -eq 'Yes') {
+        [void](Start-UpdateProc 'launcher' $false)
+    }
+})
+$btnUpN.Add_Click({
+    if ((Get-Running).Count -gt 0) { [void][Windows.Forms.MessageBox]::Show('npu-play 正在运行, 请先点「停止 npu-play」再升级。','npu-play 启动器','OK','Information'); return }
+    $N = $script:UpInfo.npuplay
+    $what = if ($N.installed) { "npu-play v$($N.current) → v$($N.latest)" } else { "安装 npu-play v$($N.latest)" }
+    if ([Windows.Forms.MessageBox]::Show(("{0}`n来源: {1}`n`n新版本会并排安装在 <启动器目录>\npu-play\ 下, 不会删除旧版本; 旧版 config.toml 若有改动会另存为 config.toml.previous。`n`n{2}`n`n继续吗?" -f $what, $N.source, $N.notes), 'npu-play 启动器', 'YesNo', 'Question') -eq 'Yes') {
+        [void](Start-UpdateProc 'npuplay' $false)
+    }
+})
+$lblBadge.Add_Click({ $body.ScrollControlIntoView($cardVer) })
+
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 500
+$timer.Add_Tick({
+    Read-NewLog
+    if ($script:SetupProc -and $script:SetupProc.HasExited) { Complete-EnvSetup }
+    elseif ($script:UpProc -and $script:UpProc.HasExited) { Complete-UpdateProc }
+    else { Update-State }
+})
+$timer.Start()
+
+$form.Add_HandleCreated({
+    try { $v = 1; [void][NpuPlay.Native]::DwmSetWindowAttribute($form.Handle, 20, [ref]$v, 4) } catch { }
+})
+$form.Add_Shown({
+    if ($chkAutoUpd.Checked -and -not $SelfTest -and -not $Screenshot) { [void](Start-UpdateProc 'check' $true) }
+})
+$form.Add_FormClosing({
+    param($sender, $e)
+    Save-Settings
+    if (-not $script:ClosingForUpdate) {
+        $run = Get-Running
+        if ($run.Count -gt 0) {
+            $r = [Windows.Forms.MessageBox]::Show("npu-play 仍在运行。`n是=同时停止 npu-play 并退出启动器`n否=仅关闭启动器, 让 npu-play 继续运行", 'npu-play 启动器', 'YesNoCancel', 'Question')
+            if ($r -eq 'Cancel') { $e.Cancel = $true; return }
+            if ($r -eq 'Yes') { foreach ($p in $run) { try { Stop-Process -Id $p.Id -Force } catch { } } }
+        }
+    }
+    $timer.Stop()
+})
+
+Update-State
+Refresh-Windows
+
+if ($Screenshot) {
+    # 仅用于验证外观: 填入演示数据后截图
+    $demo = '{"launcher":{"current":"1.0.0","latest":"1.1.0","tag":"v1.1.0","available":true,"source":"github.com/szhuamao/NPU-Play-Launcher","notes":"","error":""},"npuplay":{"installed":true,"current":"1.0.1","latest":"1.0.1","tag":"v1.0.1","available":false,"source":"github.com/AKMessi/npu-game-upscaler","notes":"","error":""}}' | ConvertFrom-Json
+    Show-UpdateInfo $demo $true
+    Write-Log '> npu-play.exe doctor'
+    Write-Log '[PASS] 模型预设 READY'
+    Write-Log '警告: QNN 初始化失败'
+    $form.Show(); $form.Activate()
+    $end = (Get-Date).AddMilliseconds(1200); while ((Get-Date) -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30 }
+    $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($form.Location, [Drawing.Point]::Empty, $form.Size)
+    $g.Dispose(); $bmp.Save($Screenshot, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+    $timer.Stop(); $form.Close()
+    Write-Output "screenshot: $Screenshot  ($($form.Width)x$($form.Height))"
+    exit 0
+}
+
+if ($SelfTest) {
+    # 自检: 用一个假的 "exe" (cmd 脚本) 验证 命令构造 -> 隐藏运行 -> 日志回显
+    $fake = Join-Path $env:TEMP 'npu-play-fake.cmd'
+    Set-Content -LiteralPath $fake -Value '@echo off&echo ARGS: %*&echo OK-LINE-2' -Encoding ASCII
+    $txtExe.Text = $fake
+    $cmbWin.Text = 'Mad Max'
+    [void](Start-Job-Exe (@('scale','--window','Mad Max') + (Get-CommonArgs)))
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline -and $txtLog.Text -notmatch 'OK-LINE-2') { Start-Sleep -Milliseconds 200; Read-NewLog }
+    $form.CreateControl()
+    $out = $txtLog.Text
+    Remove-Item -LiteralPath $fake -ErrorAction SilentlyContinue
+    Write-Output $out
+    # 环境检查 / 安装流程 (非 ARM64 机器上应得到 13 且不会提权或安装任何东西)
+    $chkAutoEnv.Checked = $true
+    $code = Test-Environment
+    Write-Output ("Test-Environment exit code = $code")
+    $ran = $false
+    Invoke-WithEnvCheck { $script:ran = $true }
+    $ran2 = $script:ran
+    Start-EnvSetup $null
+    $deadline = (Get-Date).AddSeconds(60)
+    while ($script:SetupProc -and -not $script:SetupProc.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    Complete-EnvSetup
+    Write-Output $txtLog.Text.Substring($txtLog.Text.LastIndexOf('[STEP]'))
+    $envOk = ($code -in 0,10,13) -and $ran2 -and ($null -eq $script:SetupProc)
+    if (-not $envOk) { Write-Output 'ENV FLOW FAIL'; Write-Output 'SELFTEST FAIL'; exit 1 }
+    # 更新检查流程 (需要网络; 网络不可达只提示, 不判失败)
+    [void](Start-UpdateProc 'check' $false)
+    $deadline = (Get-Date).AddSeconds(90)
+    while ($script:UpProc -and -not $script:UpProc.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    if ($script:UpProc) { Complete-UpdateProc }
+    Write-Output ('UPDATE LABELS: [{0}] [{1}]' -f $lblVerL.Text, $lblVerN.Text)
+    if ($out -match 'ARGS: scale --window "Mad Max" --preset npu-sharp --rcas 0\.35 --fit aspect --no-temporal' -and $out -match 'OK-LINE-2') { Write-Output 'SELFTEST PASS'; exit 0 }
+    Write-Output 'SELFTEST FAIL'; exit 1
+}
+
+[void]$form.ShowDialog()

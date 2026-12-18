@@ -1,0 +1,5 @@
+dist/
+shot*.png
+*.log
+.edit_trash/
+npu-play/
