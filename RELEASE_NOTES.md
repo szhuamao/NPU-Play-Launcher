@@ -1,4 +1,8 @@
-## NPU Play Launcher v1.0.5
+## NPU Play Launcher v1.0.6
+
+- 修复: 用户已通过 `npu-play-qnn-test.ps1 -Persist` (或手动) 设置了 `NPU_PLAY_QNN_DLL` 时, 「安装/修复环境」不再把它覆盖回系统自带的旧 `Framework.2` 包
+
+### v1.0.5
 
 - 新增 `npu-play-qnn-test.ps1`: 用 onnxruntime-qnn 官方 QNN EP (QAIRT 2.53) 替换系统自带的旧 QNN EP 跑一次 doctor, 用于排查 `QNN_DEVICE_ERROR_INVALID_CONFIG` (系统自带 QNN EP 只有 `Microsoft.WinML.Qualcomm.QNN.EP.Framework.2 2.2510.x`, 与新版 ONNX Runtime 不匹配时所有 HTP 配置档都会失败)。不需要管理员; 加 `-Persist` 在 doctor 通过后永久启用
 - 修复: 运行环境快照现在也列出 `MicrosoftCorporationII.WinML.*` 包

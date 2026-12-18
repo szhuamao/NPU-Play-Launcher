@@ -323,6 +323,14 @@ $qnn = Get-QnnState
 if ($war) { Say 'OK' ("Windows App Runtime 2: {0} (含 onnxruntime.dll)" -f $war.Version) } else { Say 'WARN' '缺少: Windows App Runtime 2.x (ARM64)' }
 if ($qnn) { Say 'OK' ("Windows ML QNN EP: {0}" -f $qnn.Version) } else { Say 'WARN' ("缺少: Windows ML QNN EP ({0})" -f $QnnName) }
 
+# 用户 / 实验脚本 (npu-play-qnn-test.ps1 -Persist) 自己指定的 QNN EP: 存在就尊重, 不要被系统包覆盖回去
+$userQnn = [Environment]::GetEnvironmentVariable('NPU_PLAY_QNN_DLL', 'User')
+if (-not $qnn -and $userQnn -and (Test-Path -LiteralPath $userQnn) -and $userQnn -notmatch '\\WindowsApps\\') {
+    $env:NPU_PLAY_QNN_DLL = $userQnn
+    Say 'OK' "使用用户指定的 QNN EP (NPU_PLAY_QNN_DLL): $userQnn"
+    $qnn = [pscustomobject]@{ Name = 'custom'; Version = 'custom'; InstallLocation = (Split-Path (Split-Path $userQnn)) }
+}
+
 if (-not $qnn) {
     $alt = Get-QnnAlternatives
     foreach ($a in $alt) {
