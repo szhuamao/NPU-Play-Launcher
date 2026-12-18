@@ -1,4 +1,9 @@
-## NPU Play Launcher v1.0.3
+## NPU Play Launcher v1.0.4
+
+- 新增: doctor 报 `QNN HTP` 失败时, 自动收集并输出运行环境快照 —— Windows 构建号、是否有待重启的更新、Windows App Runtime 2 / QNN EP 包版本及文件、onnxruntime 版本、NPU 驱动包里的 HTP Skel 文件, 以及 ORT / QNN 日志里的关键错误行, 便于定位「驱动正常但 NPU 会话仍创建失败」的情况
+- 优化: 失败时在界面里显示完整日志路径
+
+### v1.0.3
 
 - 修复: NPU 驱动检测会把「USB Input Device」等名字里含 "npu" 的设备(Input)误认成 NPU, 导致驱动过旧 / 未装时被误判为正常
 - 新增: 「安装/修复环境」后 doctor 报 `QNN HTP` 创建失败时, 自动诊断 NPU 设备状态 / 驱动版本, 并通过 Windows Update 查找、安装 NPU 驱动更新 (装完需重启)

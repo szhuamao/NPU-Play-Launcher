@@ -226,7 +226,8 @@ function Complete-EnvSetup {
         0  { Write-Log '== 环境就绪 =='; if ($then) { & $then } }
         12 { Write-Log '== 安装完成, 但需要重启系统后才生效 ==' }
         11 {
-            Write-Log '== 依赖组件已就绪, 但 NPU 自检 (doctor) 未通过: 多半是 Hexagon NPU 驱动过旧/未装, 见上方「诊断」输出; 更新驱动并重启后再点「环境检测」 =='
+            Write-Log '== 依赖组件已就绪, 但 NPU 自检 (doctor) 未通过, 原因见上方「诊断」「运行环境信息」输出; 排查时请把完整日志发给开发者 =='
+            Write-Log ('完整日志: ' + $script:LogFile)
             if ($then -and ([Windows.Forms.MessageBox]::Show('NPU 自检未通过, 仍要继续执行刚才的操作吗?','npu-play 启动器','YesNo','Warning') -eq 'Yes')) { & $then }
         }
         default {

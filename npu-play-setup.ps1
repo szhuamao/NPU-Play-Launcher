@@ -190,6 +190,51 @@ function Wait-ForQnn([int]$Seconds) {
     return $null
 }
 
+# ------------------------------------------------------------ 运行环境快照 (QNN HTP 失败时, 一次性收集定位所需信息)
+function Show-QnnEnvReport([string]$DoctorOutput) {
+    Say 'STEP' '收集运行环境信息 (用于定位 QNN HTP 失败原因) ...'
+    $ErrorActionPreference = 'Continue'
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        Say 'INFO' ("Windows: {0} {1}  构建 {2}.{3}" -f $cv.ProductName, $cv.DisplayVersion, $cv.CurrentBuildNumber, $cv.UBR)
+    } catch { }
+    $pend = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pend += 'WindowsUpdate' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pend += 'CBS' }
+    if ($pend.Count) { Say 'WARN' ("系统有待重启的更新 ({0}): 请先重启系统再点「环境检测」, 未重启时新装的组件 / 驱动可能不生效。" -f ($pend -join ',')) }
+    else { Say 'INFO' '没有待重启的系统更新。' }
+    foreach ($pk in @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^Microsoft\.(WindowsAppRuntime\.(2|CBS\.2)|WinML)' } | Sort-Object Name, Version)) {
+        Say 'INFO' ("包: {0}  {1}  {2}" -f $pk.Name, $pk.Version, $pk.Architecture)
+    }
+    $war = Get-WarState; $qnn = Get-QnnState
+    if ($war) {
+        $o = Join-Path $war.InstallLocation 'onnxruntime.dll'
+        try { Say 'INFO' ("onnxruntime.dll 版本: {0}  ({1})" -f (Get-Item -LiteralPath $o).VersionInfo.FileVersion, $o) } catch { }
+    }
+    if ($qnn) {
+        $dir = Join-Path $qnn.InstallLocation 'ExecutionProvider'
+        Say 'INFO' ("QNN EP 目录: {0}" -f $dir)
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Select-Object -First 40)) {
+            Say 'INFO' ("  {0}  {1}  {2:N0} KB" -f $f.Name, $f.VersionInfo.FileVersion, ($f.Length / 1KB))
+        }
+        if (-not (Get-ChildItem -LiteralPath $dir -Filter 'QnnHtp*.dll' -ErrorAction SilentlyContinue)) { Say 'WARN' 'QNN EP 目录里没有 QnnHtp*.dll: QNN EP 包不完整, 可尝试卸载后经 Windows Update 重装。' }
+    }
+    # NPU 驱动包里的 DSP 端库 (Skel) 和签名目录: 缺失说明驱动包不完整
+    try {
+        $repo = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+        foreach ($dd in @(Get-ChildItem -LiteralPath $repo -Directory -Filter 'qcnspmcdm*' -ErrorAction SilentlyContinue)) {
+            $sk = @(Get-ChildItem -LiteralPath $dd.FullName -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Skel|qnnhtp|htp.*\.(so|cat)$' } | Select-Object -ExpandProperty Name)
+            Say 'INFO' ("NPU 驱动包: {0}  (Skel/HTP 相关文件: {1})" -f $dd.Name, $(if ($sk.Count) { $sk -join ', ' } else { '无' }))
+            if (-not $sk.Count) { Say 'WARN' '该驱动包里没有找到 HTP Skel 文件, 驱动可能不完整 / 版本不匹配, 请从设备厂商处重装完整的 NPU 驱动。' }
+        }
+    } catch { }
+    # doctor 输出里真正的失败原因 (ORT / QNN 日志与各档配置的拒绝原因)
+    $keys = @($DoctorOutput -split "`r?`n" | Where-Object { $_ -match '\[E:|\bE:|rejected by driver|Failed to|failed to|error code|QNN_|Qnn.*(error|fail)' -and $_ -notmatch 'All QNN HTP config profiles failed' } |
+              ForEach-Object { ($_ -replace '^\[INFO\]\s*', '').Trim() } | Select-Object -Unique -First 12)
+    if ($keys.Count) { Say 'WARN' '日志中的关键错误 (按出现顺序):'; foreach ($k in $keys) { Say 'WARN' ('  ' + $k) } }
+    else { Say 'INFO' '日志中没有额外的 ORT / QNN 错误行。' }
+}
+
 # ------------------------------------------------------------ NPU 驱动诊断 (doctor 报 QNN HTP 失败时)
 function Show-NpuDiagnosis([bool]$TryInstall) {
     Say 'STEP' '诊断 Hexagon NPU 驱动 (QNN HTP 创建失败, 多数是驱动过旧 / 未装 / 设备异常) ...'
@@ -360,6 +405,7 @@ if ($Exe -and (Test-Path -LiteralPath $Exe) -and -not $Fast) {
         Say 'WARN' 'doctor 仍报告问题, 请查看上面的输出。'
         if ($out -match 'QNN HTP|HTP config profiles|Hexagon NPU driver') {
             Say 'WARN' 'Windows App Runtime 与 QNN EP 已就绪, 但 Hexagon NPU 无法创建会话: 问题出在 NPU 驱动 / 设备, 不在这两个组件。'
+            Show-QnnEnvReport $out
             Show-NpuDiagnosis ([bool]($Install -and (Test-Admin)))
             if ($script:NeedReboot) { Finish 12 }
         }
