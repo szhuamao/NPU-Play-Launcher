@@ -1,4 +1,8 @@
-## NPU Play Launcher v1.0.6
+## NPU Play Launcher v1.0.7
+
+- 新增 `npu-play-qnn-test.bat`: 双击即可运行 QNN EP 对照测试 (调用 `npu-play-qnn-test.ps1`, 支持 `-Persist` / `-Exe` 参数透传, 结束后暂停并提示日志位置)
+
+### v1.0.6
 
 - 修复: 用户已通过 `npu-play-qnn-test.ps1 -Persist` (或手动) 设置了 `NPU_PLAY_QNN_DLL` 时, 「安装/修复环境」不再把它覆盖回系统自带的旧 `Framework.2` 包
 
