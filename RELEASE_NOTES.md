@@ -1,4 +1,9 @@
-## NPU Play Launcher v1.0.7
+## NPU Play Launcher v1.0.8
+
+- 修复: 系统没有 `Microsoft.WinML.Qualcomm.QNN.EP.2` 且 Windows Update 也提供不了时, 「安装/修复环境」不再直接报 `QNN EP 仍未安装成功`; 现在会自动下载官方 onnxruntime-qnn 2.9.0 (约 62 MB, 一次) 作为 QNN EP, 并写入用户环境变量 `NPU_PLAY_QNN_DLL`。已有 `npu-play-qnn-test` 下载过的会直接复用
+- `npu-play-qnn-test.ps1`: 修正通过时的提示措辞 (通过只说明这套官方 EP 可用, 不代表系统自带 EP 有问题)
+
+### v1.0.7
 
 - 新增 `npu-play-qnn-test.bat`: 双击即可运行 QNN EP 对照测试 (调用 `npu-play-qnn-test.ps1`, 支持 `-Persist` / `-Exe` 参数透传, 结束后暂停并提示日志位置)
 

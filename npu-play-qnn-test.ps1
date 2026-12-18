@@ -50,7 +50,7 @@ $out | Set-Content -LiteralPath $logf -Encoding UTF8
 $out
 Write-Host "[INFO] 完整输出已保存: $logf"
 if ($out -match 'Overall Doctor Verdict:\s*READY') {
-    Write-Host '[OK] doctor 通过: 系统自带的旧 QNN EP 是问题所在。' -ForegroundColor Green
+    Write-Host '[OK] doctor 通过: 这套官方 QNN EP 在本机可用 (不代表系统自带 EP 有问题, 需另跑一次不带 NPU_PLAY_QNN_DLL 的 doctor 对比)。' -ForegroundColor Green
     if ($Persist) {
         [Environment]::SetEnvironmentVariable('NPU_PLAY_QNN_DLL', $dll, 'User')
         Write-Host "[OK] 已写入用户环境变量 NPU_PLAY_QNN_DLL (新开的程序生效)。" -ForegroundColor Green

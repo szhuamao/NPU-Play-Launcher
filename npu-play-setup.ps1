@@ -52,6 +52,13 @@ $QnnName = 'Microsoft.WinML.Qualcomm.QNN.EP.2'
 $QnnRel  = 'ExecutionProvider\onnxruntime_providers_qnn.dll'
 $MinNpuDriver = [version]'30.0.140.0'
 
+# 官方 onnxruntime-qnn (QAIRT) 的 QNN EP: 系统没有 Microsoft.WinML.Qualcomm.QNN.EP.2 时的后备 (已在 Snapdragon X Elite 上验证 doctor 通过)
+$OrtQnnVer  = '2.9.0'
+$OrtQnnUrl  = 'https://files.pythonhosted.org/packages/28/e6/e4b4be576d321cb1729246a1ad7edafa664f7fa23bd4acbae59b9e7fc682/onnxruntime_qnn-2.9.0-cp313-cp313-win_arm64.whl'
+$OrtQnnSize = 65043497
+$OrtQnnBase = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
+$OrtQnnDll  = Join-Path $OrtQnnBase ("qnn-ep-$OrtQnnVer\onnxruntime_providers_qnn.dll")
+
 # ------------------------------------------------------------ 输出
 function Say([string]$Level, [string]$Msg) {
     $color = switch ($Level) { 'OK' {'Green'} 'WARN' {'Yellow'} 'FAIL' {'Red'} 'STEP' {'Cyan'} default {'Gray'} }
@@ -92,6 +99,34 @@ function Get-QnnState {
 }
 
 # 名字对不上时的兜底: 任何带 QNN EP 的 WinML 包
+function Install-OrtQnnEp {
+    Say 'STEP' "系统没有可用的 QNN EP 包, 改用官方 onnxruntime-qnn $OrtQnnVer (约 62 MB, 下载一次) ..."
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        New-Item -ItemType Directory -Force -Path $OrtQnnBase | Out-Null
+        $whl = Join-Path $OrtQnnBase "onnxruntime_qnn-$OrtQnnVer.zip"
+        Invoke-WebRequest -Uri $OrtQnnUrl -OutFile $whl -UseBasicParsing
+        if ((Get-Item -LiteralPath $whl).Length -ne $OrtQnnSize) { Remove-Item -LiteralPath $whl -Force; Say 'FAIL' '下载文件大小不对 (检查网络 / 代理), 请重试。'; return $null }
+        $tmp = Join-Path $OrtQnnBase 'qnn-extract'
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        Expand-Archive -LiteralPath $whl -DestinationPath $tmp -Force
+        $dest = Split-Path $OrtQnnDll
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+        Move-Item -LiteralPath (Join-Path $tmp 'onnxruntime_qnn') -Destination $dest
+        Remove-Item -LiteralPath $tmp -Recurse -Force; Remove-Item -LiteralPath $whl -Force
+    } catch { Say 'FAIL' ('下载 / 解压 onnxruntime-qnn 失败: ' + $_.Exception.Message); return $null }
+    if (Test-Path -LiteralPath $OrtQnnDll) { return $OrtQnnDll }
+    Say 'FAIL' "解压后没有找到 $OrtQnnDll"; return $null
+}
+
+function Use-QnnDll([string]$Dll, [string]$Label) {
+    [Environment]::SetEnvironmentVariable('NPU_PLAY_QNN_DLL', $Dll, 'User')
+    $env:NPU_PLAY_QNN_DLL = $Dll
+    Say 'OK' "已设置用户环境变量 NPU_PLAY_QNN_DLL = $Dll (新开的程序生效)"
+    return [pscustomobject]@{ Name = $Label; Version = $Label; InstallLocation = (Split-Path (Split-Path $Dll)) }
+}
+
 function Get-QnnAlternatives {
     @(Get-AppxPackage -ErrorAction SilentlyContinue |
       Where-Object { $_.Name -match 'WinML.*(Qualcomm|QNN)|Qualcomm.*QNN.*EP' -and "$($_.Architecture)" -eq 'Arm64' })
@@ -331,6 +366,12 @@ if (-not $qnn -and $userQnn -and (Test-Path -LiteralPath $userQnn) -and $userQnn
     $qnn = [pscustomobject]@{ Name = 'custom'; Version = 'custom'; InstallLocation = (Split-Path (Split-Path $userQnn)) }
 }
 
+# 已经下载过官方 onnxruntime-qnn (例如 npu-play-qnn-test 跑过): 直接用, 不重复下载
+if (-not $qnn -and (Test-Path -LiteralPath $OrtQnnDll)) {
+    if ($Install) { $qnn = Use-QnnDll $OrtQnnDll "onnxruntime-qnn $OrtQnnVer" }
+    else { Say 'INFO' "本机已有官方 onnxruntime-qnn $OrtQnnVer ($OrtQnnDll), 加 -Install 即可设为 npu-play 使用的 QNN EP。" }
+}
+
 if (-not $qnn) {
     $alt = Get-QnnAlternatives
     foreach ($a in $alt) {
@@ -389,7 +430,11 @@ if ($war -and $qnn) {
             Say 'STEP' '等待系统注册 QNN EP 包 (最多 90 秒) ...'
             $qnn = Wait-ForQnn 90
         }
-        if ($qnn) { Say 'OK' ("Windows ML QNN EP 已就绪: {0}" -f $qnn.Version) }
+        if (-not $qnn -and -not $script:NeedReboot) {
+            $dl = Install-OrtQnnEp
+            if ($dl) { $qnn = Use-QnnDll $dl "onnxruntime-qnn $OrtQnnVer" }
+        }
+        if ($qnn) { Say 'OK' ("QNN EP 已就绪: {0}" -f $qnn.Version) }
         elseif ($script:NeedReboot) { Say 'WARN' '请重启系统后再运行本脚本或启动器确认。'; Finish 12 }
         else {
             Say 'FAIL' 'QNN EP 仍未安装成功。'
