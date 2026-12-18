@@ -628,7 +628,7 @@ function New-Card([string]$title, $y, $h) {
 $form = New-Object Windows.Forms.Form
 $form.Text = 'npu-play 快速启动器'
 $form.AutoScaleMode = 'None'
-$form.ClientSize = New-Object Drawing.Size((S 820), (S 760))
+$form.ClientSize = New-Object Drawing.Size((S 820), (S 640))
 $form.MinimumSize = New-Object Drawing.Size((S 836), (S 560))
 $form.StartPosition = 'CenterScreen'
 $form.Font = $fontUi
@@ -659,9 +659,15 @@ $txtLog.BackColor = $T.codeBg; $txtLog.ForeColor = $T.text2; $txtLog.Font = $fon
 $txtLog.ScrollBars = 'Vertical'; $txtLog.WordWrap = $true
 $logPanel.Controls.Add($txtLog)
 
-# --- 中部可滚动区
-$body = New-Object Windows.Forms.Panel
-$body.Size = New-Object Drawing.Size((S 820), (S 540)); $body.Dock = 'Fill'; $body.AutoScroll = $true; $body.BackColor = $T.bg
+# --- 中部: 三个页签页 (启动 / 性能测试 / 工具与更新), 每页可独立滚动
+function New-Page {
+    $pg = New-Object Windows.Forms.Panel
+    $pg.Size = New-Object Drawing.Size((S 820), (S 400)); $pg.Dock = 'Fill'; $pg.AutoScroll = $true; $pg.BackColor = $T.bg
+    return $pg
+}
+$pageMain  = New-Page
+$pageBench = New-Page
+$pageTool  = New-Page
 
 # 卡片1: 程序
 $cardExe = New-Card '程序' 12 90
@@ -703,7 +709,7 @@ $chkAutoEnv = Style-Check (New-Ctl Windows.Forms.CheckBox '运行前自动检查
 $cardRun.Controls.AddRange(@($cmbWin, $btnRefresh, $btnDaemon, $btnScale, $btnStop, $chkAutoEnv))
 
 # 卡片4: 工具与环境
-$cardTool = New-Card '工具与环境' 328 104
+$cardTool = New-Card '工具与环境' 12 104
 $btnDoctor  = New-Btn '环境检测 (doctor)' 14 34 150 30
 $btnPrep    = New-Btn '预编译模型缓存' 172 34 140 30
 $cardTool.Controls.Add((New-Label '分辨率' 326 34 52 30))
@@ -718,7 +724,7 @@ $btnEnvChk  = New-Btn '仅检查环境' 640 68 118 28
 $cardTool.Controls.AddRange(@($btnDoctor, $btnPrep, $txtRes, $chkVerbose, $btnList, $btnCfg, $btnLog, $btnDir, $btnSetup, $btnEnvChk))
 
 # 卡片: 性能测试与对比
-$cardBench = New-Card '性能测试与对比' 440 176
+$cardBench = New-Card '性能测试与对比' 12 176
 $cardBench.Controls.Add((New-Label '方式' 14 34 40 24))
 $cmbBMode = Style-Input (New-Ctl Windows.Forms.ComboBox $null 56 35 200 24); $cmbBMode.DropDownStyle = 'DropDownList'
 [void]$cmbBMode.Items.AddRange(@('原生 (Native)', 'Auto SR (系统自带)', 'npu-play (NPU 超分)')); $cmbBMode.SelectedIndex = 0
@@ -747,7 +753,7 @@ $lblBTip.Anchor = 'Top,Left,Right'; $lblBTip.TextAlign = 'TopLeft'
 $cardBench.Controls.Add($lblBTip)
 
 # 卡片5: 版本与升级
-$cardVer = New-Card '版本与升级' 628 106
+$cardVer = New-Card '版本与升级' 124 106
 $chkAutoUpd = Style-Check (New-Ctl Windows.Forms.CheckBox '启动时自动检查更新' 480 6 170 22); $chkAutoUpd.Checked = $true; $chkAutoUpd.Anchor = 'Top,Right'
 $btnChkUp = New-Btn '检查更新' 662 4 112 26; $btnChkUp.Anchor = 'Top,Right'
 $lblVerL = New-Label ('启动器  v' + $script:Version) 14 36 540 26 $T.text2
@@ -757,13 +763,50 @@ $btnUpL = New-Btn '升级启动器' 654 35 120 28 'primary'; $btnUpL.Anchor = 'T
 $btnUpN = New-Btn '升级 npu-play' 654 67 120 28 'primary'; $btnUpN.Anchor = 'Top,Right'; $btnUpN.Enabled = $false
 $cardVer.Controls.AddRange(@($chkAutoUpd, $btnChkUp, $lblVerL, $lblVerN, $btnUpL, $btnUpN))
 
-$body.Controls.AddRange(@($cardExe, $cardOpt, $cardRun, $cardTool, $cardBench, $cardVer))
+$pageMain.Controls.AddRange(@($cardExe, $cardOpt, $cardRun))
+$pageBench.Controls.Add($cardBench)
+$pageTool.Controls.AddRange(@($cardTool, $cardVer))
 # 末尾留白, 使滚动区底部不贴边
-$spacer = New-Object Windows.Forms.Label; $spacer.Location = New-Object Drawing.Point((S 16), (S 744)); $spacer.Size = New-Object Drawing.Size(1, (S 8)); $body.Controls.Add($spacer)
+foreach ($pg in @($pageMain, $pageBench, $pageTool)) {
+    $maxB = 0; foreach ($c in $pg.Controls) { if ($c.Bottom -gt $maxB) { $maxB = $c.Bottom } }
+    $sp = New-Object Windows.Forms.Label; $sp.Location = New-Object Drawing.Point((S 16), ($maxB + (S 4))); $sp.Size = New-Object Drawing.Size(1, (S 8)); $pg.Controls.Add($sp)
+}
 
-# 停靠顺序: 先 Fill, 再 Bottom, 最后 Top
-$form.Controls.Add($body)
+# --- 页签栏 (自绘: 系统 TabControl 在深色主题下表头发白)
+$script:TabPages = @($pageMain, $pageBench, $pageTool)
+$script:TabLabels = @()
+$script:CurTab = 0
+$tabBar = New-Object Windows.Forms.Panel
+$tabBar.Size = New-Object Drawing.Size((S 820), (S 38)); $tabBar.Dock = 'Top'; $tabBar.BackColor = $T.bg
+$tabBar.Add_Paint({ param($s, $e) $e.Graphics.DrawLine($script:PenLine, 0, $s.Height - 1, $s.Width, $s.Height - 1) })
+$tabTitles = @('启动', '性能测试', '工具与更新')
+for ($i = 0; $i -lt $tabTitles.Count; $i++) {
+    $tl = New-Label $tabTitles[$i] (16 + $i * 130) 4 124 34 $T.muted
+    $tl.TextAlign = 'MiddleCenter'; $tl.Font = $fontBold; $tl.Cursor = [Windows.Forms.Cursors]::Hand; $tl.Tag = $i
+    $tl.Add_Paint({ param($s, $e)
+        if ($script:CurTab -eq $s.Tag) {
+            $br = New-Object Drawing.SolidBrush($T.accent); $e.Graphics.FillRectangle($br, 0, $s.Height - 3, $s.Width, 3); $br.Dispose()
+        } })
+    $tl.Add_Click({ param($s, $e) Select-Tab ([int]$s.Tag) })
+    $tl.Add_MouseEnter({ param($s, $e) if ($script:CurTab -ne $s.Tag) { $s.ForeColor = $T.text } })
+    $tl.Add_MouseLeave({ param($s, $e) if ($script:CurTab -ne $s.Tag) { $s.ForeColor = $T.muted } })
+    $script:TabLabels += $tl
+    $tabBar.Controls.Add($tl)
+}
+function Select-Tab([int]$i) {
+    $script:CurTab = $i
+    for ($k = 0; $k -lt $script:TabPages.Count; $k++) {
+        $script:TabPages[$k].Visible = ($k -eq $i)
+        $script:TabLabels[$k].ForeColor = $(if ($k -eq $i) { $T.accent } else { $T.muted })
+        $script:TabLabels[$k].Invalidate()
+    }
+}
+Select-Tab 0
+
+# 停靠顺序: 先 Fill, 再 Bottom, 最后 Top (越晚添加越靠边)
+$form.Controls.AddRange(@($pageMain, $pageBench, $pageTool))
 $form.Controls.Add($logPanel)
+$form.Controls.Add($tabBar)
 $form.Controls.Add($header)
 
 # ---------------------------------------------------------------- 初始状态
@@ -940,7 +983,7 @@ $btnUpN.Add_Click({
         [void](Start-UpdateProc 'npuplay' $false)
     }
 })
-$lblBadge.Add_Click({ $body.ScrollControlIntoView($cardVer) })
+$lblBadge.Add_Click({ Select-Tab 2; $pageTool.ScrollControlIntoView($cardVer) })
 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 500
@@ -984,7 +1027,7 @@ if ($Screenshot) {
     Write-Log '> npu-play.exe doctor'
     Write-Log '[PASS] 模型预设 READY'
     Write-Log '警告: QNN 初始化失败'
-    $form.TopMost = $true; $form.Show(); $form.Activate(); if ($env:NPU_SHOT_SCROLL) { $body.ScrollControlIntoView($cardBench); $body.AutoScrollPosition = New-Object Drawing.Point(0, (S 330)) }
+    $form.TopMost = $true; $form.Show(); $form.Activate(); if ($env:NPU_SHOT_TAB) { Select-Tab ([int]$env:NPU_SHOT_TAB) }
     $end = (Get-Date).AddMilliseconds(1200); while ((Get-Date) -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30 }
     $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
     $g = [Drawing.Graphics]::FromImage($bmp)

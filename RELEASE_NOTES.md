@@ -1,4 +1,9 @@
-## NPU Play Launcher v1.1.0
+## NPU Play Launcher v1.1.1
+
+- 界面改为三个页签: 「启动」(程序 / 缩放参数 / 启动)、「性能测试」、「工具与更新」(工具与环境 / 版本与升级), 不再把所有卡片堆在一页; 日志区始终显示在底部
+- 点击页头「有可用更新」会直接跳到「工具与更新」页
+
+### v1.1.0
 
 - 新增「性能测试与对比」: 原生 / Auto SR / npu-play 三种方式可分别独立采集 (PresentMon 帧数据 + GPU/NPU/CPU 占用), 各自生成报告 (JSON / Markdown / HTML), 并可任选 2 份以上报告生成对比页 (相对基准的增减百分比、条形图、不可比项提示)。详见 README
 - 新增 `npu-play-bench.ps1` (命令行: Capture / Analyze / Compare / Selftest)
