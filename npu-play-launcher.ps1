@@ -134,6 +134,11 @@ function Start-Job-Exe([string[]]$cliArgs) {
     New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
     $script:LogFile = Join-Path $script:DataDir ('run-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
     $script:LogPos  = 0
+    # 启动器进程是在设置 NPU_PLAY_QNN_DLL 之前打开的话, 它自己的环境里没有这个变量 (setup 写的是用户级变量, 只对新进程生效),
+    # 子进程 npu-play.exe 会找不到 QNN EP -> 这里每次启动前从用户环境刷新一下
+    $userQnn = [Environment]::GetEnvironmentVariable('NPU_PLAY_QNN_DLL', 'User')
+    if ($userQnn -and (Test-Path -LiteralPath $userQnn)) { $env:NPU_PLAY_QNN_DLL = $userQnn }
+    elseif (-not $userQnn -and $env:NPU_PLAY_QNN_DLL -and -not (Test-Path -LiteralPath $env:NPU_PLAY_QNN_DLL)) { Remove-Item Env:NPU_PLAY_QNN_DLL -ErrorAction SilentlyContinue }
     $quoted = ($cliArgs | ForEach-Object { if ($_ -match '\s') { '"' + ($_ -replace '"','') + '"' } else { $_ } }) -join ' '
     Write-Log ('> npu-play.exe ' + $quoted)
     $cmd = '/s /c ""{0}" {1} > "{2}" 2>&1"' -f $exe, $quoted, $script:LogFile

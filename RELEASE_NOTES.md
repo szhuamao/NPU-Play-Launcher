@@ -1,4 +1,8 @@
-## NPU Play Launcher v1.0.8
+## NPU Play Launcher v1.0.9
+
+- 修复: 「安装/修复环境」设置了 `NPU_PLAY_QNN_DLL` 后, 已经打开的启动器仍启动不了带 QNN EP 的 `npu-play.exe` (预编译模型缓存报 `Could not locate ARM64 onnxruntime_providers_qnn.dll`)。启动器现在每次运行 npu-play 前都会从用户环境变量刷新它, 不需要重开启动器
+
+### v1.0.8
 
 - 修复: 系统没有 `Microsoft.WinML.Qualcomm.QNN.EP.2` 且 Windows Update 也提供不了时, 「安装/修复环境」不再直接报 `QNN EP 仍未安装成功`; 现在会自动下载官方 onnxruntime-qnn 2.9.0 (约 62 MB, 一次) 作为 QNN EP, 并写入用户环境变量 `NPU_PLAY_QNN_DLL`。已有 `npu-play-qnn-test` 下载过的会直接复用
 - `npu-play-qnn-test.ps1`: 修正通过时的提示措辞 (通过只说明这套官方 EP 可用, 不代表系统自带 EP 有问题)
