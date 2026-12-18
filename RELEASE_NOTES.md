@@ -1,4 +1,10 @@
-## NPU Play Launcher v1.0.9
+## NPU Play Launcher v1.1.0
+
+- 新增「性能测试与对比」: 原生 / Auto SR / npu-play 三种方式可分别独立采集 (PresentMon 帧数据 + GPU/NPU/CPU 占用), 各自生成报告 (JSON / Markdown / HTML), 并可任选 2 份以上报告生成对比页 (相对基准的增减百分比、条形图、不可比项提示)。详见 README
+- 新增 `npu-play-bench.ps1` (命令行: Capture / Analyze / Compare / Selftest)
+- 注意: Auto SR 的开关由 Windows 控制, 工具只能提示并在报告里记录相关注册表原始值, 无法替你开关或验证; PresentMon 官方只有 x64 版, 在 ARM64 机器上经仿真运行 (尚未在 ARM64 + 真实游戏上验证)
+
+### v1.0.9
 
 - 修复: 「安装/修复环境」设置了 `NPU_PLAY_QNN_DLL` 后, 已经打开的启动器仍启动不了带 QNN EP 的 `npu-play.exe` (预编译模型缓存报 `Could not locate ARM64 onnxruntime_providers_qnn.dll`)。启动器现在每次运行 npu-play 前都会从用户环境变量刷新它, 不需要重开启动器
 

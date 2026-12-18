@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $stage = Join-Path $dist 'stage'
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-$files = 'npu-play-launcher.bat','npu-play-launcher.ps1','npu-play-setup.ps1','npu-play-update.ps1','npu-play-qnn-test.ps1','npu-play-qnn-test.bat','VERSION','README.md','LICENSE'
+$files = 'npu-play-launcher.bat','npu-play-launcher.ps1','npu-play-setup.ps1','npu-play-update.ps1','npu-play-qnn-test.ps1','npu-play-qnn-test.bat','npu-play-bench.ps1','VERSION','README.md','LICENSE'
 foreach ($f in $files) {
     $p = Join-Path $root $f
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage } elseif ($f -ne 'LICENSE') { throw "缺少文件: $f" }
