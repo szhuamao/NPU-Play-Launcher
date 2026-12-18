@@ -100,7 +100,7 @@ function Get-QnnAlternatives {
 function Get-NpuDriver {
     try {
         Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop |
-            Where-Object { $_.DeviceName -match 'NPU|Hexagon' } |
+            Where-Object { $_.DeviceName -match '(?<![A-Za-z])NPU(?![A-Za-z])|Hexagon|Neural\s*Process' } |
             Select-Object -First 1
     } catch { $null }
 }
@@ -188,6 +188,63 @@ function Wait-ForQnn([int]$Seconds) {
         Start-Sleep -Seconds 3
     }
     return $null
+}
+
+# ------------------------------------------------------------ NPU 驱动诊断 (doctor 报 QNN HTP 失败时)
+function Show-NpuDiagnosis([bool]$TryInstall) {
+    Say 'STEP' '诊断 Hexagon NPU 驱动 (QNN HTP 创建失败, 多数是驱动过旧 / 未装 / 设备异常) ...'
+    $ErrorActionPreference = 'Continue'
+    $ents = @()
+    try { $ents = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.Name -match '(?<![A-Za-z])NPU(?![A-Za-z])|Hexagon|Neural\s*Process' }) } catch { }
+    if ($ents.Count -eq 0) {
+        Say 'WARN' '设备管理器里没有找到 NPU / Hexagon / 神经处理器 设备: 未安装 NPU 驱动, 或设备被禁用 / 本机无 Hexagon NPU。'
+    }
+    foreach ($e in $ents) {
+        $lvl = if ($e.ConfigManagerErrorCode -eq 0) { 'INFO' } else { 'WARN' }
+        Say $lvl ("NPU 设备: {0}  状态={1}  错误码={2}" -f $e.Name, $e.Status, $e.ConfigManagerErrorCode)
+    }
+    $drvs = @()
+    try { $drvs = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceName -match '(?<![A-Za-z])NPU(?![A-Za-z])|Hexagon|Neural\s*Process' } | Sort-Object DeviceName, DriverVersion -Unique) } catch { }
+    foreach ($d in $drvs) {
+        $dt = ''; try { $dt = ([Management.ManagementDateTimeConverter]::ToDateTime($d.DriverDate)).ToString('yyyy-MM-dd') } catch { }
+        Say 'INFO' ("NPU 驱动: {0}  版本 {1}  日期 {2}  提供商 {3}  ({4})" -f $d.DeviceName, $d.DriverVersion, $dt, $d.DriverProviderName, $d.InfName)
+        $dv = $null; [void][version]::TryParse($d.DriverVersion, [ref]$dv)
+        if ($dv -and $dv -lt $MinNpuDriver) { Say 'WARN' ("该驱动版本低于 npu-play 要求的 {0}, 这就是 QNN HTP 失败的原因。" -f $MinNpuDriver) }
+    }
+    # Windows Update 上的驱动更新
+    Say 'STEP' '通过 Windows Update 查找 NPU 驱动更新 ...'
+    try {
+        $session  = New-Object -ComObject Microsoft.Update.Session
+        $searcher = $session.CreateUpdateSearcher()
+        $r = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Driver'")
+        $found = @()
+        for ($i = 0; $i -lt $r.Updates.Count; $i++) {
+            $u = $r.Updates.Item($i)
+            if ($u.Title -match 'Qualcomm|Hexagon|(?<![A-Za-z])NPU(?![A-Za-z])|Neural\s*Process|Snapdragon') { $found += $u }
+        }
+        if ($found.Count -eq 0) {
+            Say 'INFO' 'Windows Update 没有提供 NPU 驱动更新。'
+        } else {
+            $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+            foreach ($u in $found) { Say 'INFO' ("可用驱动更新: {0}" -f $u.Title); if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$coll.Add($u) }
+            if ($TryInstall) {
+                Say 'STEP' '下载并安装 NPU 驱动更新 ...'
+                $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll
+                $dr = $dl.Download()
+                if ($dr.ResultCode -ne 2) { Say 'FAIL' ("驱动下载失败, 结果码 {0} (HRESULT 0x{1:X8})" -f $dr.ResultCode, $dr.HResult) }
+                else {
+                    $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
+                    $ir = $inst.Install()
+                    if ($ir.ResultCode -eq 2 -or $ir.ResultCode -eq 3) {
+                        Say 'OK' '驱动更新已安装。'
+                        $script:NeedReboot = $true
+                        Say 'WARN' '请重启系统后, 再点「环境检测」确认。'
+                    } else { Say 'FAIL' ("驱动安装失败, 结果码 {0} (HRESULT 0x{1:X8})" -f $ir.ResultCode, $ir.HResult) }
+                }
+            } else { Say 'INFO' '点「安装/修复环境」可自动安装这些驱动更新。' }
+        }
+    } catch { Say 'WARN' ('查询 Windows Update 驱动失败: ' + $_.Exception.Message) }
+    Say 'INFO' '仍未解决时: 1) 设置 > Windows 更新 > 高级选项 > 可选更新 里安装 Qualcomm NPU 驱动  2) 从设备厂商(OEM)官网下载并安装最新 NPU 驱动  3) 重启后再点「环境检测」'
 }
 
 # ------------------------------------------------------------ 主流程
@@ -299,7 +356,15 @@ if ($Exe -and (Test-Path -LiteralPath $Exe) -and -not $Fast) {
     $out = & $Exe doctor 2>&1 | Out-String
     $out.TrimEnd().Split("`n") | ForEach-Object { Say 'INFO' ($_.TrimEnd()) }
     if ($out -match 'Overall Doctor Verdict:\s*READY') { Say 'OK' 'doctor 通过, 可以使用。' }
-    else { Say 'WARN' 'doctor 仍报告问题, 请查看上面的输出。'; Finish 11 }
+    else {
+        Say 'WARN' 'doctor 仍报告问题, 请查看上面的输出。'
+        if ($out -match 'QNN HTP|HTP config profiles|Hexagon NPU driver') {
+            Say 'WARN' 'Windows App Runtime 与 QNN EP 已就绪, 但 Hexagon NPU 无法创建会话: 问题出在 NPU 驱动 / 设备, 不在这两个组件。'
+            Show-NpuDiagnosis ([bool]($Install -and (Test-Admin)))
+            if ($script:NeedReboot) { Finish 12 }
+        }
+        Finish 11
+    }
 }
 if ($script:NeedReboot) { Finish 12 }
 Finish 0
