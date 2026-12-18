@@ -1,6 +1,6 @@
 ﻿<#
   打包启动器发布包: dist\NPU-Play-Launcher-v<VERSION>.zip
-  内容: bat + 3 个 ps1 + VERSION + README + LICENSE(若有)
+  内容: bat + 4 个 ps1 + VERSION + README + LICENSE(若有)
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $stage = Join-Path $dist 'stage'
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-$files = 'npu-play-launcher.bat','npu-play-launcher.ps1','npu-play-setup.ps1','npu-play-update.ps1','VERSION','README.md','LICENSE'
+$files = 'npu-play-launcher.bat','npu-play-launcher.ps1','npu-play-setup.ps1','npu-play-update.ps1','npu-play-qnn-test.ps1','VERSION','README.md','LICENSE'
 foreach ($f in $files) {
     $p = Join-Path $root $f
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage } elseif ($f -ne 'LICENSE') { throw "缺少文件: $f" }

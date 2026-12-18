@@ -1,4 +1,9 @@
-## NPU Play Launcher v1.0.4
+## NPU Play Launcher v1.0.5
+
+- 新增 `npu-play-qnn-test.ps1`: 用 onnxruntime-qnn 官方 QNN EP (QAIRT 2.53) 替换系统自带的旧 QNN EP 跑一次 doctor, 用于排查 `QNN_DEVICE_ERROR_INVALID_CONFIG` (系统自带 QNN EP 只有 `Microsoft.WinML.Qualcomm.QNN.EP.Framework.2 2.2510.x`, 与新版 ONNX Runtime 不匹配时所有 HTP 配置档都会失败)。不需要管理员; 加 `-Persist` 在 doctor 通过后永久启用
+- 修复: 运行环境快照现在也列出 `MicrosoftCorporationII.WinML.*` 包
+
+### v1.0.4
 
 - 新增: doctor 报 `QNN HTP` 失败时, 自动收集并输出运行环境快照 —— Windows 构建号、是否有待重启的更新、Windows App Runtime 2 / QNN EP 包版本及文件、onnxruntime 版本、NPU 驱动包里的 HTP Skel 文件, 以及 ORT / QNN 日志里的关键错误行, 便于定位「驱动正常但 NPU 会话仍创建失败」的情况
 - 优化: 失败时在界面里显示完整日志路径

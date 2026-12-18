@@ -203,7 +203,7 @@ function Show-QnnEnvReport([string]$DoctorOutput) {
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pend += 'CBS' }
     if ($pend.Count) { Say 'WARN' ("系统有待重启的更新 ({0}): 请先重启系统再点「环境检测」, 未重启时新装的组件 / 驱动可能不生效。" -f ($pend -join ',')) }
     else { Say 'INFO' '没有待重启的系统更新。' }
-    foreach ($pk in @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^Microsoft\.(WindowsAppRuntime\.(2|CBS\.2)|WinML)' } | Sort-Object Name, Version)) {
+    foreach ($pk in @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^Microsoft(CorporationII)?\.(WindowsAppRuntime\.(2|CBS\.2)|WinML)' } | Sort-Object Name, Version)) {
         Say 'INFO' ("包: {0}  {1}  {2}" -f $pk.Name, $pk.Version, $pk.Architecture)
     }
     $war = Get-WarState; $qnn = Get-QnnState
