@@ -6,6 +6,7 @@ Windows 11 ARM64（骁龙 X）上 [npu-play](https://github.com/AKMessi/npu-game
 - **快速启动**：选择预设 / RCAS 锐化 / 适配方式，一键启动热键守护或缩放选中窗口；封装 `npu-play.exe` 命令行，不改动其本身。
 - **环境检查 / 安装**（`npu-play-setup.ps1`）：检查并安装 Windows App Runtime 2 与 Windows ML QNN 执行提供程序（经 Windows Update），检查 NPU 驱动；运行前自动检查，缺失时询问是否安装（自动 UAC 提权）。
 - **性能测试与对比**（`npu-play-bench.ps1`，启动器里的「性能测试与对比」卡片）：三种方式各自独立采集、各自生成性能报告，再任选几份做对比。
+  - **一键测试**：选好游戏后点「一键测试 3 种方式并对比」，按 原生 → Auto SR → npu-play 的顺序逐个采集（每步前会提示该步要做的游戏设置，可跳过 / 终止；npu-play 由启动器自动启动和停止），最后自动生成对比报告。也可以用「仅采集所选方式」单独跑某一种。
   - **原生**：游戏直接用输出分辨率渲染，不开超分。
   - **Auto SR**：游戏用较低分辨率渲染，由 Windows 自带「自动超分辨率」放大。开关在 Windows 里（设置 > 系统 > 屏幕 > 图形，卡片里有「Auto SR 设置」快捷入口），本工具无法替你打开或确认，采集前会提示。
   - **npu-play**：游戏用较低分辨率渲染，由 npu-play 用 Hexagon NPU 放大；采集时若 npu-play 没运行，会按你选的游戏窗口自动启动缩放。
