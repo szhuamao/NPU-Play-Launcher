@@ -272,3 +272,4 @@ function New-DiagBundle([string]$dataDir, [string]$outDir, [string]$version, [st
         return $zip
     } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
+

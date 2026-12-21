@@ -69,8 +69,10 @@ $script:BenchStart = $null; $script:BenchWarm = 0; $script:BenchSec = 0
 $script:Counting   = $false    # 采集前倒计时中
 $script:CountCancel = $false
 $script:BenchCancelled = $false
+$script:ShotBefore = ''
 $script:LastSuite  = $null     # 上次未完成的一键测试: game / done / reports
 . (Join-Path $script:Root 'npu-play-sys.ps1')
+try { . (Join-Path $script:Root 'npu-play-shot.ps1') } catch { }   # 截图功能单独成文件, 被拦截只是少了截图
 $script:BenchLog   = ''
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $script:Version = '0.0.0'
@@ -616,6 +618,7 @@ function Complete-Bench {
         if ($m.Success) { $rep = $m.Groups[1].Value.Trim() }
     }
     $script:BenchProc = $null; $script:BenchKind = ''; $script:BenchStart = $null
+    if ($script:ShotBefore) { Remove-Item -LiteralPath $script:ShotBefore -Force -ErrorAction SilentlyContinue; $script:ShotBefore = '' }
     $ok = ($code -eq 0 -and $rep -and (Test-Path -LiteralPath $rep))
     $S = $script:Suite
     if (-not $S -and $kind -eq 'capture') { Restore-BenchEnv }
@@ -738,23 +741,36 @@ function Advance-BenchSuite {
     }
     Finish-BenchSuite
 }
-# 返回 started | skipped | abort
-function Start-SuiteStep([string]$mode, [int]$no) {
+# 每种方式开始前的提示文字 (一键测试的每一步 / 单项采集共用)
+function Get-ModeStepText([string]$mode, [string]$head, [string]$choices) {
     $sel = Get-BenchSel
     $o = $txtBOut.Text.Trim(); $rr = $txtBRender.Text.Trim()
     $warm = [int]$numBWarm.Value; $sec = [int]$numBSec.Value; $cnt = [int]$numBCount.Value
-    $total = $script:Suite.Modes.Count
-    $head = "步骤 $no/$total · $($script:BenchModeNames[$mode])`n`n"
-    $tail = "`n`n点「是」后有 ${cnt} 秒倒计时, 请在倒计时内切回游戏; 随后先预热 ${warm}s, 再采集 ${sec}s。`n是 = 开始    否 = 跳过这种方式    取消 = 终止整个测试"
     $hasAuto = [bool]$script:AutoSrProfile
     switch ($mode) {
         'native'  { $body = "1. 游戏里把分辨率设为 $o (直接以输出分辨率渲染)`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动关闭' } else { '确认 Windows「自动超分辨率」对该游戏是关闭的' }) + "`n3. 让游戏停在要测试的场景" }
         'autosr'  { $body = "1. 游戏里把分辨率降为 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动开启 (部分游戏需重启后才应用)' } else { '打开 设置 > 系统 > 屏幕 > 图形, 为该游戏开启「自动超分辨率」 (未校准, 启动器无法替你开关或确认)' }) + "`n3. 让游戏回到同一个测试场景" }
         'npuplay' { $body = "1. 游戏分辨率保持 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动关闭, 避免和 npu-play 叠加' } else { '把该游戏的「自动超分辨率」关掉, 否则会和 npu-play 叠加' }) + "`n3. 启动器会自动用 npu-play 缩放窗口「$($sel.Title)」, 采集结束后自动停止它" }
     }
+    $shot = $(if ($chkBShot.Checked) { "`n`n采集时会自动截取游戏画面放进报告" + $(if ($mode -eq 'npuplay') { ' (含 npu-play 启动前的「超分前」画面)' } else { '' }) + ', 请不要让其他窗口挡住游戏。' } else { '' })
+    $tail = "`n`n点「是」后有 ${cnt} 秒倒计时, 请在倒计时内切回游戏; 随后先预热 ${warm}s, 再采集 ${sec}s。`n" + $choices
+    return ($head + $body + $shot + $tail)
+}
+# 截一张屏幕画面 (游戏必须在前台); 返回文件路径, 失败返回 ''
+function Take-BenchShot([string]$tag, [string]$exe) {
+    if (-not (Get-Command Save-ScreenShot -ErrorAction SilentlyContinue)) { Write-Log '截图功能不可用 (npu-play-shot.ps1 缺失或被安全软件拦截), 报告里不含画面截图。'; return '' }
+    $p = Join-Path (Join-Path $script:DataDir 'shots') ('{0}-{1}.png' -f $tag, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $r = Save-ScreenShot $p @([IO.Path]::GetFileNameWithoutExtension($exe))
+    if ($r.ok) { Write-Log ('已截取「超分前」画面 ({0}x{1})。' -f $r.w, $r.h); return $p }
+    Write-Log ('超分前截图跳过: ' + $r.msg); return ''
+}
+# 返回 started | skipped | abort
+function Start-SuiteStep([string]$mode, [int]$no) {
+    $total = $script:Suite.Modes.Count
+    $text = Get-ModeStepText $mode ("步骤 $no/$total · $($script:BenchModeNames[$mode])`n`n") "`n是 = 开始    否 = 跳过这种方式    取消 = 终止整个测试"
     # 弹窗之前先把桌面设成输出分辨率, 你去调游戏设置时桌面已经是目标分辨率了
     if (-not (Enter-BenchDesktop)) { return 'abort' }
-    $r = Ask-Box ($head + $body + $tail) 'YesNoCancel' 'Information' 'Yes'
+    $r = Ask-Box $text 'YesNoCancel' 'Information' 'Yes'
     if ($r -eq 'Cancel') { return 'abort' }
     if ($r -ne 'Yes') { Write-Log ('已跳过: ' + $script:BenchModeNames[$mode]); return 'skipped' }
     # 弹窗期间游戏可能又改了显示模式: 不一致且显示器支持时再设一遍
@@ -813,6 +829,12 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
             if ($rc -eq 'Yes') { $script:NoCompareForBench = $true }
         }
     }
+    if (-not $suite) {
+        # 和一键测试一样: 先把桌面设好, 再给出这一种方式的操作提示
+        if (-not (Enter-BenchDesktop)) { return (Fail-Capture $suite) }
+        $txt = Get-ModeStepText $mode ("单项采集 · $($script:BenchModeNames[$mode])`n`n") "是 = 开始    否 = 取消"
+        if ((Ask-Box $txt 'YesNo' 'Information' 'Yes') -ne 'Yes') { Write-Log '已取消采集。'; return (Fail-Capture $suite) }
+    }
     $running = @(Get-Running)
     if ($mode -ne 'npuplay' -and $running.Count -gt 0) {
         if (-not $suite) {
@@ -821,13 +843,7 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
         foreach ($p in $running) { try { Stop-Process -Id $p.Id -Force } catch { } }
         Start-Sleep -Milliseconds 800
     }
-    if (-not $suite) {
-        if (-not (Enter-BenchDesktop)) { return (Fail-Capture $suite) }
-        $script:CurAutoSr = Prepare-AutoSr $mode
-        if ($mode -eq 'autosr' -and $script:CurAutoSr -ne 'on') {
-            if ([Windows.Forms.MessageBox]::Show("Auto SR 的开关在 Windows 里, 启动器还没校准 (或自动设置没成功), 无法替你打开或确认。`n请确认:`n  1. 设置 > 系统 > 屏幕 > 图形 里已为该游戏开启「自动超分辨率」 (可点「Auto SR 设置」)`n  2. 游戏分辨率已设为较低的渲染分辨率`n`n确认无误, 开始采集吗?", 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return (Fail-Capture $suite) }
-        }
-    }
+    if (-not $suite) { $script:CurAutoSr = Prepare-AutoSr $mode }
     if (-not (Wait-Countdown ([int]$numBCount.Value) '采集')) {
         $script:BenchCancelled = $true; Write-Log '已取消采集。'; return (Fail-Capture $suite)
     }
@@ -835,9 +851,8 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
     if ($mode -eq 'npuplay' -and $running.Count -eq 0) {
         if (-not (Test-Exe)) { return (Fail-Capture $suite) }
         if (-not $sel.Title) { [void][Windows.Forms.MessageBox]::Show("npu-play 没有运行, 且没有窗口标题可用于启动缩放。`n请先在「游戏进程」里从列表中选择该游戏 (带窗口标题), 或手动用「缩放上方选中窗口」启动 npu-play。", 'npu-play 启动器', 'OK', 'Information'); return (Fail-Capture $suite) }
-        if (-not $suite) {
-            if ([Windows.Forms.MessageBox]::Show(("npu-play 没有运行。现在自动缩放窗口 `"{0}`" 并开始采集吗?" -f $sel.Title), 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return (Fail-Capture $suite) }
-        }
+        # 超分前画面: npu-play 启动之前, 游戏以渲染分辨率直接显示的样子
+        if ($chkBShot.Checked) { $script:ShotBefore = Take-BenchShot 'before' $sel.Exe }
         Save-Settings
         if (-not (Start-Job-Exe (@('scale', '--window', $sel.Title) + (Get-CommonArgs)))) { return (Fail-Capture $suite) }
         if ($suite) { $script:Suite.StartedNpu = $true }
@@ -856,6 +871,8 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
            '-RenderRes',('"{0}"' -f (& $clean $renderRes)),'-OutputRes',('"{0}"' -f (& $clean $txtBOut.Text.Trim())),
            '-AutoSrState',$script:CurAutoSr)
     if ($mode -eq 'npuplay') { $a += @('-NpuPlayArgs', ('"{0}"' -f (& $clean ((Get-CommonArgs) -join ' ')))) }
+    if (-not $chkBShot.Checked) { $a += '-NoShot' }
+    elseif ($script:ShotBefore -and (Test-Path -LiteralPath $script:ShotBefore)) { $a += @('-ShotBefore', ('"{0}"' -f $script:ShotBefore)) }
     Write-Log ('> 采集 [{0}] {1}  预热 {2}s + 采集 {3}s' -f $script:BenchModeNames[$mode], $sel.Exe, [int]$numBWarm.Value, [int]$numBSec.Value)
     $started = [bool](Start-BenchProc 'capture' $a)
     if (-not $started) { return (Fail-Capture $suite) }
@@ -1040,7 +1057,7 @@ function Save-Settings {
             res = $txtRes.Text; verbose = $chkVerbose.Checked; autoenv = $chkAutoEnv.Checked
             autoupdate = $chkAutoUpd.Checked
             tab = $script:CurTab; bmode = $cmbBMode.SelectedIndex; bgame = $cmbBGame.Text; brender = $txtBRender.Text; bout = $txtBOut.Text
-            bsec = [int]$numBSec.Value; bwarm = [int]$numBWarm.Value; bdesk = $chkBDesk.Checked; bcount = [int]$numBCount.Value
+            bsec = [int]$numBSec.Value; bwarm = [int]$numBWarm.Value; bdesk = $chkBDesk.Checked; bshot = $chkBShot.Checked; bcount = [int]$numBCount.Value
             autosr = $script:AutoSrProfile; lastSuite = $script:LastSuite
         } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:Settings -Encoding UTF8
     } catch { }
@@ -1237,7 +1254,7 @@ $btnEnvChk  = New-Btn '仅检查环境' 640 68 118 28
 $cardTool.Controls.AddRange(@($btnDoctor, $btnPrep, $txtRes, $chkVerbose, $btnList, $btnCfg, $btnLog, $btnDir, $btnSetup, $btnEnvChk))
 
 # 页2 卡片: 测试目标
-$cardBench = New-Card '测试目标' 12 140
+$cardBench = New-Card '测试目标' 12 168
 $cardBench.Controls.Add((New-Label '游戏进程' 14 34 64 24))
 $cmbBGame = Style-Input (New-Ctl Windows.Forms.ComboBox $null 80 35 574 24); $cmbBGame.DropDownStyle = 'DropDown'; $cmbBGame.Anchor = 'Top,Left,Right'
 $btnBRefresh = New-Btn '刷新' 662 31 112 28; $btnBRefresh.Anchor = 'Top,Right'
@@ -1255,9 +1272,11 @@ $chkBDesk = Style-Check (New-Ctl Windows.Forms.CheckBox '采集前自动把桌�
 $cardBench.Controls.Add((New-Label '切回游戏倒计时(秒)' 464 102 134 24))
 $numBCount = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 602 103 60 24); $numBCount.Minimum = 0; $numBCount.Maximum = 30; $numBCount.Value = 5
 $cardBench.Controls.AddRange(@($chkBDesk, $numBCount))
+$chkBShot = Style-Check (New-Ctl Windows.Forms.CheckBox '采集时截取游戏画面放进报告 (含 npu-play 启动前的「超分前」画面, 用于画质对比)' 14 130 700 24); $chkBShot.Checked = $true
+$cardBench.Controls.Add($chkBShot)
 
 # 页2 卡片: 开始测试
-$cardBRun = New-Card '开始测试' 160 236
+$cardBRun = New-Card '开始测试' 188 236
 $btnBAll  = New-Btn '一键测试 3 种方式并对比' 14 34 240 36 'primary'
 $btnBStop = New-Btn '停止' 262 34 100 36 'danger'
 $lblBAuto = New-Label '' 374 34 400 36 $T.muted; $lblBAuto.Anchor = 'Top,Left,Right'
@@ -1404,6 +1423,7 @@ if (Test-Path -LiteralPath $script:Settings) {
         if ($s.brender) { $txtBRender.Text = [string]$s.brender }
         if ($s.bout) { $txtBOut.Text = [string]$s.bout; $script:HadSavedOut = $true }
         if ($null -ne $s.bdesk) { $chkBDesk.Checked = [bool]$s.bdesk }
+        if ($null -ne $s.bshot) { $chkBShot.Checked = [bool]$s.bshot }
         if ($null -ne $s.bcount) { $numBCount.Value = [decimal][math]::Min(30, [math]::Max(0, [int]$s.bcount)) }
         if ($s.autosr) { $script:AutoSrProfile = ConvertTo-AutoSrProfile $s.autosr }
         if ($s.lastSuite -and $s.lastSuite.game) { $script:LastSuite = @{ game = [string]$s.lastSuite.game; done = @($s.lastSuite.done); reports = @($s.lastSuite.reports) } }
@@ -1742,6 +1762,8 @@ if ($SelfTest) {
     $dOk = ($n0 -eq 1) -and -not (Test-Path -LiteralPath $delDir)
     Refresh-Reports $true
     if (-not ($pOk -and $rOk -and $cOk -and $fOk -and $dOk)) { Write-Output ("NEW FEATURES FAIL: progress=$pOk resume=$rOk precheck=$cOk filter=$fOk delete=$dOk"); Write-Output 'SELFTEST FAIL'; exit 1 }
+    $stx = Get-ModeStepText 'autosr' 'H`n' '是 = 开始'
+    if (-not ($chkBShot -and $stx -match '2560x1440' -and $stx -match '自动截取游戏画面' -and $stx -match '是 = 开始')) { Write-Output ('STEP TEXT FAIL: ' + $stx); Write-Output 'SELFTEST FAIL'; exit 1 }
     Write-Output 'NEW FEATURES PASS'
     Remove-Item -LiteralPath $script:ReportsDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($env:NPU_SUITE_SELFTEST_GAME) {

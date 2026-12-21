@@ -37,12 +37,14 @@ param(
     [string]$NpuPlayArgs = '',
     [string]$Notes = '',
     [string]$AutoSrState = '',
+    [string]$ShotBefore = '',
     [string]$Csv = '',
     [string]$Reports = '',
     [string]$Baseline = '',
     [string]$ReportsDir = '',
     [string]$PresentMon = '',
     [string]$LogFile = '',
+    [switch]$NoShot,
     [switch]$Force,
     [switch]$Elevated
 )
@@ -57,6 +59,8 @@ if ($AutoSrState -notin '', 'on', 'off', 'manual') { $AutoSrState = '' }
 # 可选的系统辅助库 (Get-DesktopMode 等); 不存在时退回 WMI
 $sysLib = Join-Path $script:Root 'npu-play-sys.ps1'
 if (Test-Path -LiteralPath $sysLib) { try { . $sysLib } catch { } }
+$shotLib = Join-Path $script:Root 'npu-play-shot.ps1'
+if (Test-Path -LiteralPath $shotLib) { try { . $shotLib } catch { } }
 $DataDir = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
 if (-not $ReportsDir) { $ReportsDir = Join-Path $DataDir 'reports' }
 if (-not $LogFile) {
@@ -727,7 +731,7 @@ function ConvertTo-Html5($reps, [int]$bi) {
     [void]$sb.Append('body{background:#0b1210;color:#e8f2ec;font:14px "Segoe UI",sans-serif;margin:24px}h1{color:#1ec8a5;font-size:22px}h2{color:#1ec8a5;font-size:16px;margin-top:28px}h3{color:#8aa398;font-size:14px;margin:16px 0 4px}')
     [void]$sb.Append('table{border-collapse:collapse;background:#12201c}th,td{border:1px solid #243832;padding:6px 12px;text-align:right}th:first-child,td:first-child{text-align:left}th{color:#1ec8a5;background:#0e1a16}')
     [void]$sb.Append('.up{color:#ff6b6b}.dn{color:#3dd68c}.n{color:#8aa398}.d{font-size:12px;margin-left:6px}.best{background:#143a2e;font-weight:600}.star{color:#f5c542;margin-right:4px}.sum{background:#12201c;border:1px solid #243832;border-left:4px solid #1ec8a5;padding:12px 18px;margin:16px 0;max-width:980px}.sum .big{font-size:16px;font-weight:600;color:#e8f2ec}.sum li{margin:4px 0}.legend{font-size:12px;color:#8aa398;margin:8px 0}.warn{color:#e6b84d}.muted{color:#8aa398}')
-    [void]$sb.Append('.bar{height:14px;background:#1ec8a5;border-radius:2px;min-width:2px}.barbg{background:#0c1512;border:1px solid #243832;width:420px}.lab{width:380px;display:inline-block;overflow:hidden;text-overflow:ellipsis}.row{margin:6px 0;white-space:nowrap}.row>*{vertical-align:middle}')
+    [void]$sb.Append('.shots{display:flex;flex-wrap:wrap;gap:12px}.shots figure{margin:0;width:calc(50% - 8px);min-width:420px;background:#12201c;border:1px solid #243832;padding:8px;box-sizing:border-box}.shots img{width:100%;display:block;cursor:zoom-in;margin-bottom:4px}.shots img.crop{image-rendering:pixelated}.shots img.z{position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;background:#000;z-index:9;cursor:zoom-out;margin:0}.bar{height:14px;background:#1ec8a5;border-radius:2px;min-width:2px}.barbg{background:#0c1512;border:1px solid #243832;width:420px}.lab{width:380px;display:inline-block;overflow:hidden;text-overflow:ellipsis}.row{margin:6px 0;white-space:nowrap}.row>*{vertical-align:middle}')
     [void]$sb.Append('code{background:#0a100e;padding:1px 5px}li{margin:3px 0}</style></head><body>')
     [void]$sb.Append('<h1>' + (& $e $title) + '</h1><div class="muted">游戏: ' + (& $e $reps[0].game.process) + ' &nbsp;·&nbsp; 生成: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ' &nbsp;·&nbsp; ' + (& $e "npu-play-launcher $Version") + '</div>')
     # 综合结论
@@ -784,6 +788,8 @@ function ConvertTo-Html5($reps, [int]$bi) {
         [void]$sb.Append('</tr>')
     }
     [void]$sb.Append('</table>')
+    $shotHtml = New-ShotHtml $reps
+    if ($shotHtml) { [void]$sb.Append($shotHtml) }
     # 随时间变化 (旧报告没有时间线数据时不画)
     $c1 = New-TimelineSvg $reps 'fps' '帧率随时间变化 (每个点 = 一段时间内的平均 FPS)'
     $c2 = New-TimelineSvg $reps 'maxFt' '最大帧时间随时间变化 (ms, 越低越好; 尖峰 = 卡顿)'
@@ -811,11 +817,68 @@ function ConvertTo-Html5($reps, [int]$bi) {
     return $sb.ToString()
 }
 
+# ---- 画面截图: 转成报告里用的 JPEG (最宽 1280) 和中心 320x180 的原始像素裁剪 (放大看细节)
+function Convert-ShotForReport([string]$src, [string]$dir, [string]$tag) {
+    Add-Type -AssemblyName System.Drawing
+    $img = $null
+    try {
+        $img = New-Object Drawing.Bitmap($src)
+        $w = $img.Width; $h = $img.Height
+        $tw = [math]::Min(1280, $w); $th = [int][math]::Round($h * $tw / $w)
+        $bmp = New-Object Drawing.Bitmap($tw, $th); $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; $g.DrawImage($img, 0, 0, $tw, $th); $g.Dispose()
+        $enc = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+        $ep = New-Object Drawing.Imaging.EncoderParameters(1)
+        $ep.Param[0] = New-Object Drawing.Imaging.EncoderParameter([Drawing.Imaging.Encoder]::Quality, [long]85)
+        $bmp.Save((Join-Path $dir "shot-$tag.jpg"), $enc, $ep); $bmp.Dispose()
+        $cw = [math]::Min(320, $w); $ch = [math]::Min(180, $h)
+        $rc = New-Object Drawing.Rectangle([int](($w - $cw) / 2), [int](($h - $ch) / 2), $cw, $ch)
+        $cb = $img.Clone($rc, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        $cb.Save((Join-Path $dir "crop-$tag.png"), [Drawing.Imaging.ImageFormat]::Png); $cb.Dispose()
+        return [ordered]@{ full = "shot-$tag.jpg"; crop = "crop-$tag.png"; w = $w; h = $h; cw = $cw; ch = $ch }
+    } catch { Say 'WARN' ('截图转换失败: ' + $_.Exception.Message); return $null }
+    finally { if ($img) { $img.Dispose() } }
+}
+function Get-DataUri([string]$dir, [string]$name, [string]$mime) {
+    if (-not $name) { return '' }
+    $f = Join-Path $dir $name
+    if (-not (Test-Path -LiteralPath $f)) { return '' }
+    return ('data:' + $mime + ';base64,' + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f)))
+}
+# 报告里的「画面对比」: 超分前 (npu-play 启动前的游戏画面) / 各方式超分后, 附帧率等关键数据; 没有截图的报告不画
+function New-ShotHtml($reps) {
+    $e = { param($t) [Net.WebUtility]::HtmlEncode([string]$t) }
+    $figs = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $reps) {
+        $sc = $r.screenshots; $dir = [string]$r._dir
+        if (-not $sc -or -not $dir -or -not $sc.after) { continue }
+        $one = {
+            param($shot, [string]$cap, [string]$stat)
+            $full = Get-DataUri $dir $shot.full 'image/jpeg'; if (-not $full) { return }
+            $crop = Get-DataUri $dir $shot.crop 'image/png'
+            $h = '<figure><img src="' + $full + '" alt="">'
+            if ($crop) { $h += '<img class="crop" src="' + $crop + '" alt=""><div class="muted">↑ 画面中心 ' + $shot.cw + 'x' + $shot.ch + ' 像素放大 (点击图片可全屏查看)</div>' }
+            $h += '<figcaption><b>' + (& $e $cap) + '</b><br><span class="muted">' + (& $e $stat) + '</span></figcaption></figure>'
+            $figs.Add($h)
+        }
+        $p = $r.primary
+        $lat = $(if ($null -ne $p.latencyMs) { ' · 延迟 ' + (F $p.latencyMs 1) + ' ms' } else { '' })
+        $npu = $(if ($r.counters -and $r.counters.available -and $r.mode -eq 'npuplay' -and $r.counters.npuPct) { ' · NPU ' + (F $r.counters.npuPct.mean 0) + '%' } else { '' })
+        if ($r.mode -eq 'npuplay' -and $sc.before) {
+            & $one $sc.before ('超分前: 游戏以 ' + $r.renderRes + ' 直接显示') ('npu-play 启动前截取, 没有单独的帧率数据; 渲染分辨率 ' + $r.renderRes)
+        }
+        & $one $sc.after $r.label ('{0} FPS · 1% Low {1}{2}{3} · 桌面 {4}' -f (F $p.displayedFps), (F $p.low1), $lat, $npu, $(if ($r.desktopRes) { $r.desktopRes } else { '?' }))
+    }
+    if ($figs.Count -eq 0) { return '' }
+    return ('<h2>画面对比</h2><div class="legend">采集中途 (以及 npu-play 启动前) 对屏幕的截图, 看超分前后的画面差异; 每张图下方是该方式的帧率等关键数据。请确保几次测试停在同一场景, 否则差异可能来自画面内容。点击图片全屏查看, 再点一次返回。</div><div class="shots">' + ($figs -join '') + '</div>' +
+        '<script>document.querySelectorAll(".shots img").forEach(function(i){i.onclick=function(){i.classList.toggle("z")}})</script>')
+}
 function Save-ReportFiles($rep, [string]$dir) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $json = Join-Path $dir 'report.json'
     [IO.File]::WriteAllText($json, ($rep | ConvertTo-Json -Depth 8), $utf8)
     $obj = Get-Content -LiteralPath $json -Raw -Encoding UTF8 | ConvertFrom-Json
+    $obj | Add-Member -NotePropertyName _dir -NotePropertyValue $dir -Force
     [IO.File]::WriteAllText((Join-Path $dir 'report.md'), (ConvertTo-Md @($obj) 0), $utf8)
     [IO.File]::WriteAllText((Join-Path $dir 'report.html'), (ConvertTo-Html5 @($obj) 0), $utf8)
     return (Join-Path $dir 'report.html')
@@ -836,7 +899,7 @@ function Read-Reports([string]$spec) {
         if (Test-Path -LiteralPath $s -PathType Container) { $f = Join-Path $s 'report.json' }
         elseif (-not (Test-Path -LiteralPath $s) -and (Test-Path -LiteralPath (Join-Path $ReportsDir "$s\report.json"))) { $f = Join-Path $ReportsDir "$s\report.json" }
         if (-not (Test-Path -LiteralPath $f)) { Say 'FAIL' "找不到报告: $s"; return $null }
-        try { $list += ,(Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { Say 'FAIL' "报告无法解析: $f"; return $null }
+        try { $o = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; $o | Add-Member -NotePropertyName _dir -NotePropertyValue (Split-Path -Parent $f) -Force; $list += ,$o } catch { Say 'FAIL' "报告无法解析: $f"; return $null }
     }
     return $list
 }
@@ -908,9 +971,16 @@ function Invoke-Capture {
     $gamePids = @($gameProcs | ForEach-Object { $_.Id }); $npuPids = @($npuProcs | ForEach-Object { $_.Id })
     $samples = New-Object System.Collections.Generic.List[object]
     $nextLog = 10; $limit = $Warmup + $Seconds + 45
+    $afterPng = Join-Path $dir0 'shot-after-raw.png'; $shotDone = $false; $shotTry = 0; $shotMsg = ''
+    $canShot = (-not $NoShot) -and [bool](Get-Command Save-ScreenShot -ErrorAction SilentlyContinue)
     while (-not $pmProc.HasExited) {
         $el = ((Get-Date) - $t0).TotalSeconds
         if ($el -ge ($Warmup + 1) -and $el -le ($Warmup + $Seconds + 1)) { $samples.Add((Get-CounterSample ($gamePids + $npuPids))) }
+        if ($canShot -and -not $shotDone -and $shotTry -lt 3 -and $el -ge ($Warmup + [math]::Max(3.0, $Seconds / 2.0)) -and $el -le ($Warmup + $Seconds - 1)) {
+            $shotTry++
+            $sr = Save-ScreenShot $afterPng @($gname, 'npu-play')
+            if ($sr.ok) { $shotDone = $true; Say 'INFO' ('已截取采集中的画面 ({0}x{1})' -f $sr.w, $sr.h) } else { $shotMsg = [string]$sr.msg }
+        }
         if ($el -ge $nextLog) { Say 'INFO' ('  已进行 {0:N0}s / {1}s ...' -f $el, ($Warmup + $Seconds)); $nextLog += 10 }
         if ($el -gt $limit) { Say 'WARN' 'PresentMon 超时未结束, 强制停止。'; try { $pmProc.Kill() } catch { }; break }
         Start-Sleep -Milliseconds 600
@@ -937,6 +1007,12 @@ function Invoke-Capture {
         Say 'FAIL' "采集到的数据里没有 $Game 的有效帧 (游戏是否在呈现画面? 是否被最小化?)。"
         Finish 3
     }
+    $shots = [ordered]@{}
+    if ($shotDone) { $c = Convert-ShotForReport $afterPng $dir0 'after'; if ($c) { $shots['after'] = $c } }
+    elseif ($canShot -and $shotMsg) { Say 'WARN' ('没有截到画面: ' + $shotMsg) }
+    if ($ShotBefore -and $Mode -eq 'npuplay' -and (Test-Path -LiteralPath $ShotBefore)) { $c = Convert-ShotForReport $ShotBefore $dir0 'before'; if ($c) { $shots['before'] = $c } }
+    Remove-Item -LiteralPath $afterPng -Force -ErrorAction SilentlyContinue
+    if ($shots.Count -gt 0) { $rep['screenshots'] = $shots }
     $html = Save-ReportFiles $rep $dir0
     Show-ReportSummary $rep
     Say 'OK' "报告已保存: $dir0"
@@ -1066,6 +1142,37 @@ function Invoke-Selftest {
         Check ($htc -match '<svg' -and $htc -match '<polyline' -and $htc -match '#8aa398' -and $htc -match '#4aa3ff' -and $htc -match '#1ec8a5') 'HTML 应含 SVG 折线图及三种颜色'
         Check ((ConvertTo-Html5 @($c1) 0) -match '<svg') '单报告 HTML 也应有图表'
         Check (($mdc -notmatch '<svg')) 'Markdown 不应含图表'
+        # 画面对比: 合成截图 -> 转换 -> 嵌入 HTML
+        Add-Type -AssemblyName System.Drawing
+        function New-FakePng([string]$path, [int]$seed) {
+            $b = New-Object Drawing.Bitmap(1920, 1080); $g = [Drawing.Graphics]::FromImage($b)
+            $g.Clear([Drawing.Color]::FromArgb(40 + $seed * 30, 90, 140)); $g.FillEllipse([Drawing.Brushes]::Orange, 800 + $seed * 20, 400, 300, 300); $g.Dispose()
+            $b.Save($path, [Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+        }
+        $k = 0
+        foreach ($rp in @($c1, $c2, $c3)) {
+            $dd = Join-Path $tmp $rp.id; New-Item -ItemType Directory -Force -Path $dd | Out-Null
+            $pa = Join-Path $tmp ("fake-a$k.png"); New-FakePng $pa $k
+            $sh = [ordered]@{ after = (Convert-ShotForReport $pa $dd 'after') }
+            if ($rp.mode -eq 'npuplay') { $pb = Join-Path $tmp 'fake-b.png'; New-FakePng $pb 5; $sh['before'] = (Convert-ShotForReport $pb $dd 'before') }
+            $rp | Add-Member -NotePropertyName screenshots -NotePropertyValue $sh -Force
+            $rp | Add-Member -NotePropertyName _dir -NotePropertyValue $dd -Force
+            $k++
+        }
+        $hs = ConvertTo-Html5 @($c1, $c2, $c3) 0
+        Check ($hs -match '<h2>画面对比</h2>' -and $hs -match 'data:image/jpeg;base64,' -and $hs -match 'data:image/png;base64,' -and $hs -match '超分前') '带截图的报告应有「画面对比」(含超分前 / JPEG / 裁剪)'
+        Check (([regex]::Matches($hs, '<figure>')).Count -eq 4) "应有 4 张图 (原生 / Auto SR / 超分前 / npu-play), 实际 $(([regex]::Matches($hs, '<figure>')).Count)"
+        Check ($c1.screenshots.after.cw -eq 320 -and $c1.screenshots.after.ch -eq 180 -and $c1.screenshots.after.w -eq 1920) '裁剪应为 320x180, 原图 1920 宽'
+        Check ((ConvertTo-Html5 @($c1) 0) -match '画面对比') '单份报告也应显示截图'
+        $hn = ConvertTo-Html5 @($c1b = ($c1 | ConvertTo-Json -Depth 8 | ConvertFrom-Json)) 0
+        $c1b.PSObject.Properties.Remove('screenshots')
+        Check ((ConvertTo-Html5 @($c1b) 0) -notmatch '画面对比') '没有截图的报告不应有「画面对比」'
+        if (Get-Command Test-BitmapDark -ErrorAction SilentlyContinue) {
+            $bk = New-Object Drawing.Bitmap(64, 36); $gg = [Drawing.Graphics]::FromImage($bk); $gg.Clear([Drawing.Color]::Black); $gg.Dispose()
+            $bw = New-Object Drawing.Bitmap(64, 36); $gg = [Drawing.Graphics]::FromImage($bw); $gg.Clear([Drawing.Color]::Gray); $gg.Dispose()
+            Check ((Test-BitmapDark $bk) -and -not (Test-BitmapDark $bw)) '黑屏检测: 全黑为真, 灰色为假'
+            $bk.Dispose(); $bw.Dispose()
+        }
         # 旧报告 (无时间线) 不画图
         $old = @($c1, $c2) | ForEach-Object { $o = $_ | ConvertTo-Json -Depth 8 | ConvertFrom-Json; $o.primary.PSObject.Properties.Remove('timeline'); $o.primary.PSObject.Properties.Remove('segFpsCv'); $o }
         Check ((ConvertTo-Html5 @($old) 0) -notmatch '<svg') '没有时间线数据的旧报告不应画图'
