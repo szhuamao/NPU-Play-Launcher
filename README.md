@@ -12,7 +12,7 @@ Windows 11 ARM64（骁龙 X）上 [npu-play](https://github.com/AKMessi/npu-game
   - **npu-play**：游戏用较低分辨率渲染，由 npu-play 用 Hexagon NPU 放大；采集时若 npu-play 没运行，会按你选的游戏窗口自动启动缩放。
   - 指标：显示 / 提交帧率、1% Low / 0.1% Low、帧时间 avg/P95/P99/最大、卡顿帧占比、未显示帧占比、提交→显示延迟，以及 GPU 3D / NPU / CPU 占用率。npu-play 方式的主指标取 `npu-play.exe` 叠加层的出帧（你实际看到的画面），同时记录游戏自身渲染帧率。
   - 帧数据来自 [Intel PresentMon](https://github.com/GameTechDev/PresentMon)（首次采集时按固定 SHA-256 从其官方 Release 下载到 `%LOCALAPPDATA%\npu-play-launcher\tools`；目前官方只发布 x64 版，在 ARM64 上经仿真运行）。需要管理员权限时会自动弹 UAC。
-  - 报告保存在 `%LOCALAPPDATA%\npu-play-launcher\reports\<时间>-<方式>-<游戏>\`（`report.json` / `report.md` / `report.html` 与原始 `presentmon.csv`）；「对比报告...」选 2 份以上，生成带增减百分比和条形图的对比页（基准默认取第一个「原生」报告）。对比时会提示游戏 / 输出分辨率 / 系统 / 电源模式不一致。
+  - 报告保存在 `%LOCALAPPDATA%\npu-play-launcher\reports\<时间>-<方式>-<游戏>\`（`report.json` / `report.md` / `report.html` 与原始 `presentmon.csv`）；在「报告对比」页勾选 2 份以上，点「对比所选」，生成带增减百分比和条形图的对比页（基准默认取第一个「原生」报告；游戏或输出分辨率不一致会在页内提示）。该页还可打开 / 删除所选报告、打开最近一次对比和报告目录。对比时会提示游戏 / 输出分辨率 / 系统 / 电源模式不一致。
   - 命令行：`npu-play-bench.ps1 -Action Capture -Mode native|autosr|npuplay -Game xxx.exe -Seconds 60`、`-Action Analyze -Csv <PresentMon.csv> ...`、`-Action Compare -Reports a,b,c`、`-Action Selftest`（离线自检）。
 - **升级**（`npu-play-update.ps1`）：
   - 升级启动器自身：从本仓库最新 Release 下载并就地替换（旧文件备份在 `%LOCALAPPDATA%\npu-play-launcher\backup`，失败自动回滚），完成后自动重启。
