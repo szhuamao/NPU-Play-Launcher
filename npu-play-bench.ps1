@@ -358,10 +358,60 @@ function Get-Delta($v, $b, $m) {
     $pct = ($v - $b) / $b * 100.0
     return @{ text = ('{0}{1}%' -f $(if ($pct -ge 0) { '+' } else { '' }), (F $pct 1)); val = $pct }
 }
+# 颜色只看正负: + 红, - 绿, 持平灰 (红涨绿跌). 指标是否"更好"另用 ★ 标注 (帧率越高越好, 帧时间 / 延迟 / 卡顿越低越好)
 function Get-DeltaClass($delta, $m) {
-    if ($null -eq $delta -or $null -eq $m.hb) { return 'n' }
-    if ([math]::Abs($delta.val) -lt 0.5) { return 'n' }
-    if (($delta.val -gt 0) -eq [bool]$m.hb) { return 'g' } else { return 'b' }
+    if ($null -eq $delta) { return 'n' }
+    $r = [math]::Round([double]$delta.val, 1)
+    if ($r -gt 0) { return 'up' }
+    if ($r -lt 0) { return 'dn' }
+    return 'n'
+}
+# 某指标表现最好的列下标 (数值差在容差内算并列); 无法判断优劣 / 全部持平 / 不足 2 个有效值时返回空
+function Get-BestIdx($vals, $m) {
+    if ($null -eq $m.hb) { return @() }
+    $idx = @(); for ($k = 0; $k -lt $vals.Count; $k++) { if ($null -ne $vals[$k]) { $idx += $k } }
+    if ($idx.Count -lt 2) { return @() }
+    $nums = @($idx | ForEach-Object { [double]$vals[$_] })
+    $best = if ($m.hb) { ($nums | Measure-Object -Maximum).Maximum } else { ($nums | Measure-Object -Minimum).Minimum }
+    $tol = if ($m.pp) { 0.1 } else { [math]::Abs($best) * 0.005 }
+    $win = @($idx | Where-Object { [math]::Abs([double]$vals[$_] - $best) -le $tol })
+    if ($win.Count -ge $idx.Count) { return @() }
+    return $win
+}
+# 综合结论: 统计每种方式在多少个可判断优劣的指标上领先
+function Get-Verdict($reps) {
+    $n = $reps.Count
+    $wins = New-Object 'int[]' $n
+    $won = @(); for ($k = 0; $k -lt $n; $k++) { $won += ,(New-Object System.Collections.Generic.List[string]) }
+    $total = 0
+    foreach ($m in $Metrics) {
+        if ($null -eq $m.hb) { continue }
+        $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
+        $bi = @(Get-BestIdx $vals $m)
+        if ($m.p -eq 'primary.fps') { continue }   # 与显示帧率重复, 不重复计分
+        if (@($vals | Where-Object { $null -ne $_ }).Count -ge 2) { $total++ }
+        foreach ($k in $bi) { $wins[$k]++; $won[$k].Add(($m.l -replace ' \(.*$', '')) }
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $max = ($wins | Measure-Object -Maximum).Maximum
+    $tops = @(); for ($k = 0; $k -lt $n; $k++) { if ($wins[$k] -eq $max) { $tops += $k } }
+    $head = ''
+    if ($max -eq 0) { $head = '各方式在所有指标上基本持平, 没有明显更好的一方。' }
+    elseif ($tops.Count -eq 1) { $head = '综合表现最好: ' + $reps[$tops[0]].label + ' (在 ' + $total + ' 项可比较指标中领先 ' + $max + ' 项)。' }
+    else { $head = '综合表现并列最好: ' + (($tops | ForEach-Object { $reps[$_].label }) -join ' / ') + ' (各领先 ' + $max + ' 项, 共 ' + $total + ' 项可比较指标)。' }
+    # 显示帧率基本相同 -> 多半被刷新率 / 垂直同步限制
+    $fv = @($reps | ForEach-Object { Get-Prop $_ 'primary.displayedFps' } | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+    $capNote = ''
+    if ($fv.Count -ge 2) {
+        $fmax = ($fv | Measure-Object -Maximum).Maximum; $fmin = ($fv | Measure-Object -Minimum).Minimum
+        if ($fmax -gt 0 -and (($fmax - $fmin) / $fmax) -lt 0.01) { $capNote = '各方式平均帧率基本相同 (可能被刷新率 / 垂直同步限制), 流畅度差异主要看 1% Low 和帧时间。' }
+    }
+    $per = @()
+    for ($k = 0; $k -lt $n; $k++) {
+        $t = if ($won[$k].Count -gt 0) { ($won[$k] -join '、') } else { '无' }
+        $per += [pscustomobject]@{ label = $reps[$k].label; wins = $wins[$k]; items = $t }
+    }
+    return [pscustomobject]@{ head = $head; per = $per; capNote = $capNote; total = $total; wins = $wins; tops = $tops }
 }
 
 function Select-Baseline($reps, [string]$spec) {
@@ -394,6 +444,16 @@ function ConvertTo-Md($reps, [int]$bi) {
     $title = if ($reps.Count -gt 1) { 'npu-play 性能对比报告' } else { 'npu-play 性能报告' }
     [void]$sb.AppendLine("# $title"); [void]$sb.AppendLine()
     [void]$sb.AppendLine(('游戏: {0}   生成: {1}   工具: {2}' -f $reps[0].game.process, (Get-Date -Format 'yyyy-MM-dd HH:mm'), "npu-play-launcher $Version")); [void]$sb.AppendLine()
+    if ($reps.Count -gt 1) {
+        $v = Get-Verdict $reps
+        [void]$sb.AppendLine('## 综合结论'); [void]$sb.AppendLine()
+        [void]$sb.AppendLine('**' + $v.head + '**'); [void]$sb.AppendLine()
+        foreach ($pp in $v.per) { [void]$sb.AppendLine(('- {0}: 领先 {1} 项{2}' -f $pp.label, $pp.wins, $(if ($pp.wins -gt 0) { ' — ' + $pp.items } else { '' }))) }
+        if ($v.capNote) { [void]$sb.AppendLine('- ' + $v.capNote) }
+        [void]$sb.AppendLine('- 只比较性能, 不含画质; Auto SR / npu-play 先用较低分辨率渲染再放大, 画质请自行观察。')
+        [void]$sb.AppendLine(); [void]$sb.AppendLine('## 指标'); [void]$sb.AppendLine()
+        [void]$sb.AppendLine('括号内为相对基准的变化: ▲ = 比基准高, ▼ = 比基准低; ★ = 该指标表现最好 (帧率越高越好; 帧时间 / 延迟 / 卡顿越低越好, 相差 0.5% 以内算并列)。'); [void]$sb.AppendLine()
+    }
     $hdr = '| 指标 |'; $sep = '|---|'
     for ($i = 0; $i -lt $reps.Count; $i++) { $hdr += ' ' + $reps[$i].label + $(if ($i -eq $bi -and $reps.Count -gt 1) { ' (基准)' } else { '' }) + ' |'; $sep += '---:|' }
     [void]$sb.AppendLine($hdr); [void]$sb.AppendLine($sep)
@@ -403,13 +463,16 @@ function ConvertTo-Md($reps, [int]$bi) {
         $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
         if (@($vals | Where-Object { $null -ne $_ }).Count -eq 0) { continue }
         $row = '| ' + $m.l + ' |'
+        $bestIdx = @(); if ($reps.Count -gt 1) { $bestIdx = @(Get-BestIdx $vals $m) }
         for ($i = 0; $i -lt $reps.Count; $i++) {
             $cell = F $vals[$i] $m.d
-            if ($i -ne $bi -and $reps.Count -gt 1) { $d = Get-Delta $vals[$i] $vals[$bi] $m; if ($d) { $cell += ' (' + $d.text + ')' } }
+            if ($bestIdx -contains $i) { $cell = '★ ' + $cell }
+            if ($i -ne $bi -and $reps.Count -gt 1) { $d = Get-Delta $vals[$i] $vals[$bi] $m; if ($d) { $cls = Get-DeltaClass $d $m; $cell += ' (' + $(if ($cls -eq 'up') { '▲' } elseif ($cls -eq 'dn') { '▼' } else { '' }) + $d.text + ')' } }
             $row += ' ' + $cell + ' |'
         }
         [void]$sb.AppendLine($row)
     }
+    if ($reps.Count -gt 1) { $row = '| ★ 领先指标数 |'; for ($i = 0; $i -lt $reps.Count; $i++) { $row += ' {0} / {1} |' -f $v.wins[$i], $v.total }; [void]$sb.AppendLine($row) }
     [void]$sb.AppendLine()
     $notes = Get-CompareNotes $reps
     if ($notes.Count -gt 0) { [void]$sb.AppendLine('## 注意'); foreach ($n in $notes) { [void]$sb.AppendLine("- $n") }; [void]$sb.AppendLine() }
@@ -431,10 +494,19 @@ function ConvertTo-Html5($reps, [int]$bi) {
     [void]$sb.Append('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + (& $e $title) + '</title><style>')
     [void]$sb.Append('body{background:#0b1210;color:#e8f2ec;font:14px "Segoe UI",sans-serif;margin:24px}h1{color:#1ec8a5;font-size:22px}h2{color:#1ec8a5;font-size:16px;margin-top:28px}')
     [void]$sb.Append('table{border-collapse:collapse;background:#12201c}th,td{border:1px solid #243832;padding:6px 12px;text-align:right}th:first-child,td:first-child{text-align:left}th{color:#1ec8a5;background:#0e1a16}')
-    [void]$sb.Append('.g{color:#3dd68c}.b{color:#ff6b6b}.n{color:#8aa398}.d{font-size:12px;margin-left:6px}.warn{color:#e6b84d}.muted{color:#8aa398}')
+    [void]$sb.Append('.up{color:#ff6b6b}.dn{color:#3dd68c}.n{color:#8aa398}.d{font-size:12px;margin-left:6px}.best{background:#143a2e;font-weight:600}.star{color:#f5c542;margin-right:4px}.sum{background:#12201c;border:1px solid #243832;border-left:4px solid #1ec8a5;padding:12px 18px;margin:16px 0;max-width:980px}.sum .big{font-size:16px;font-weight:600;color:#e8f2ec}.sum li{margin:4px 0}.legend{font-size:12px;color:#8aa398;margin:8px 0}.warn{color:#e6b84d}.muted{color:#8aa398}')
     [void]$sb.Append('.bar{height:14px;background:#1ec8a5;border-radius:2px;min-width:2px}.barbg{background:#0c1512;border:1px solid #243832;width:420px}.lab{width:380px;display:inline-block;overflow:hidden;text-overflow:ellipsis}.row{margin:6px 0;white-space:nowrap}.row>*{vertical-align:middle}')
     [void]$sb.Append('code{background:#0a100e;padding:1px 5px}li{margin:3px 0}</style></head><body>')
     [void]$sb.Append('<h1>' + (& $e $title) + '</h1><div class="muted">游戏: ' + (& $e $reps[0].game.process) + ' &nbsp;·&nbsp; 生成: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ' &nbsp;·&nbsp; ' + (& $e "npu-play-launcher $Version") + '</div>')
+    # 综合结论
+    if ($reps.Count -gt 1) {
+        $v = Get-Verdict $reps
+        [void]$sb.Append('<div class="sum"><div class="big">' + (& $e $v.head) + '</div><ul>')
+        foreach ($pp in $v.per) { [void]$sb.Append('<li><b>' + (& $e $pp.label) + '</b>: 领先 ' + $pp.wins + ' 项' + $(if ($pp.wins -gt 0) { ' — ' + (& $e $pp.items) } else { '' }) + '</li>') }
+        if ($v.capNote) { [void]$sb.Append('<li class="warn">' + (& $e $v.capNote) + '</li>') }
+        if (@(Get-CompareNotes $reps).Count -gt 0) { [void]$sb.Append('<li class="warn">下方「注意」列出了测试条件不一致的地方, 结论仅供参考。</li>') }
+        [void]$sb.Append('<li class="muted">只比较性能, 不含画质; Auto SR / npu-play 先用较低分辨率渲染再放大, 画质请自行观察。</li></ul></div>')
+    }
     # 摘要
     if ($reps.Count -gt 1) {
         $b = $reps[$bi]; $parts = @()
@@ -447,7 +519,9 @@ function ConvertTo-Html5($reps, [int]$bi) {
         if ($parts.Count -gt 0) { [void]$sb.Append('<p>相对基准 <b>' + (& $e $b.label) + '</b>: ' + (& $e ($parts -join ' ; ')) + '</p>') }
     }
     # 表格
-    [void]$sb.Append('<h2>指标</h2><table><tr><th>指标</th>')
+    [void]$sb.Append('<h2>指标</h2>')
+    if ($reps.Count -gt 1) { [void]$sb.Append('<div class="legend">括号里的百分比是相对基准的变化: <span class="up">红色 = 比基准高 (+)</span>, <span class="dn">绿色 = 比基准低 (−)</span>, 灰色 = 持平。<span class="star">★</span>表示该指标表现最好 (帧率越高越好; 帧时间、延迟、卡顿越低越好), 数值相差 0.5% 以内算并列。</div>') }
+    [void]$sb.Append('<table><tr><th>指标</th>')
     for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<th>' + (& $e $reps[$i].label) + $(if ($i -eq $bi -and $reps.Count -gt 1) { '<br><span class="muted">(基准)</span>' } else { '' }) + '</th>') }
     [void]$sb.Append('</tr><tr><td>方式</td>'); foreach ($r in $reps) { [void]$sb.Append('<td>' + (& $e $r.modeLabel) + '</td>') }
     [void]$sb.Append('</tr><tr><td>渲染→输出分辨率</td>'); foreach ($r in $reps) { [void]$sb.Append('<td>' + (& $e ('{0}→{1}' -f $(if ($r.renderRes) { $r.renderRes } else { '?' }), $(if ($r.outputRes) { $r.outputRes } else { '?' }))) + '</td>') }
@@ -456,11 +530,19 @@ function ConvertTo-Html5($reps, [int]$bi) {
         $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
         if (@($vals | Where-Object { $null -ne $_ }).Count -eq 0) { continue }
         [void]$sb.Append('<tr><td>' + (& $e $m.l) + '</td>')
+        $bestIdx = @(); if ($reps.Count -gt 1) { $bestIdx = @(Get-BestIdx $vals $m) }
         for ($i = 0; $i -lt $reps.Count; $i++) {
             $cell = & $e (F $vals[$i] $m.d)
+            $isBest = ($bestIdx -contains $i)
+            if ($isBest) { $cell = '<span class="star">★</span>' + $cell }
             if ($i -ne $bi -and $reps.Count -gt 1) { $d = Get-Delta $vals[$i] $vals[$bi] $m; if ($d) { $cell += '<span class="d ' + (Get-DeltaClass $d $m) + '">' + (& $e $d.text) + '</span>' } }
-            [void]$sb.Append("<td>$cell</td>")
+            [void]$sb.Append($(if ($isBest) { '<td class="best">' } else { '<td>' }) + $cell + '</td>')
         }
+        [void]$sb.Append('</tr>')
+    }
+    if ($reps.Count -gt 1) {
+        [void]$sb.Append('<tr><td><b>★ 领先指标数</b></td>')
+        for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<td><b>' + $v.wins[$i] + ' / ' + $v.total + '</b></td>') }
         [void]$sb.Append('</tr>')
     }
     [void]$sb.Append('</table>')
@@ -673,7 +755,7 @@ function Invoke-Selftest {
         $bi = Select-Baseline $reps ''
         if ($reps[$bi].mode -ne 'native') { Say 'FAIL' '自检: 基准应为 native'; $ok = $false }
         $md = ConvertTo-Md $reps $bi; $html = ConvertTo-Html5 $reps $bi
-        if ($md -notmatch '显示帧率 FPS' -or $md -notmatch '\(\+\d' -or $html -notmatch 'class="d g"') { Say 'FAIL' '自检: 对比输出缺少预期内容 (指标行 / 增减百分比 / 着色)'; $ok = $false }
+        if ($md -notmatch '显示帧率 FPS' -or $md -notmatch '\([▲▼]?[+-]\d' -or $html -notmatch 'class="d (up|dn)"' -or $html -notmatch 'class="best"' -or $html -notmatch '综合表现' -or $md -notmatch '## 综合结论') { Say 'FAIL' '自检: 对比输出缺少预期内容 (指标行 / 增减百分比 / 着色)'; $ok = $false }
         $bi2 = Select-Baseline $reps 'autosr'
         if ($reps[$bi2].mode -ne 'autosr') { Say 'FAIL' '自检: 按标签选择基准失败'; $ok = $false }
         Write-Host $md
