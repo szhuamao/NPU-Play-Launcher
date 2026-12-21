@@ -839,6 +839,18 @@ function Convert-ShotForReport([string]$src, [string]$dir, [string]$tag) {
     } catch { Say 'WARN' ('截图转换失败: ' + $_.Exception.Message); return $null }
     finally { if ($img) { $img.Dispose() } }
 }
+# 两张截图的平均亮度差 (64x36 缩略图, 0-255); 很小说明两张图几乎一样
+function Get-ShotDiff([string]$a, [string]$b) {
+    Add-Type -AssemblyName System.Drawing
+    $res = $null
+    try {
+        $mk = { param($f) $i = New-Object Drawing.Bitmap($f); $t = New-Object Drawing.Bitmap(64, 36); $g = [Drawing.Graphics]::FromImage($t); $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear; $g.DrawImage($i, 0, 0, 64, 36); $g.Dispose(); $i.Dispose(); $t }
+        $ba = & $mk $a; $bb = & $mk $b; $sum = 0.0
+        for ($y = 0; $y -lt 36; $y++) { for ($x = 0; $x -lt 64; $x++) { $p = $ba.GetPixel($x, $y); $q = $bb.GetPixel($x, $y); $sum += ([math]::Abs($p.R - $q.R) + [math]::Abs($p.G - $q.G) + [math]::Abs($p.B - $q.B)) / 3.0 } }
+        $ba.Dispose(); $bb.Dispose(); $res = $sum / (64 * 36)
+    } catch { }
+    return $res
+}
 function Get-DataUri([string]$dir, [string]$name, [string]$mime) {
     if (-not $name) { return '' }
     $f = Join-Path $dir $name
@@ -864,10 +876,12 @@ function New-ShotHtml($reps) {
         $p = $r.primary
         $lat = $(if ($null -ne $p.latencyMs) { ' · 延迟 ' + (F $p.latencyMs 1) + ' ms' } else { '' })
         $npu = $(if ($r.counters -and $r.counters.available -and $r.mode -eq 'npuplay' -and $r.counters.npuPct) { ' · NPU ' + (F $r.counters.npuPct.mean 0) + '%' } else { '' })
-        if ($r.mode -eq 'npuplay' -and $sc.before) {
-            & $one $sc.before ('超分前: 游戏以 ' + $r.renderRes + ' 直接显示') ('npu-play 启动前截取, 没有单独的帧率数据; 渲染分辨率 ' + $r.renderRes)
+        if ($sc.before) {
+            $why = $(if ($r.mode -eq 'autosr') { 'Auto SR 暂时关闭时截取' } else { 'npu-play 启动前截取' })
+            & $one $sc.before ('超分前: 游戏以 ' + $r.renderRes + ' 直接显示 (' + $r.modeLabel + ')') ($why + ', 没有单独的帧率数据; 渲染分辨率 ' + $r.renderRes)
         }
-        & $one $sc.after $r.label ('{0} FPS · 1% Low {1}{2}{3} · 桌面 {4}' -f (F $p.displayedFps), (F $p.low1), $lat, $npu, $(if ($r.desktopRes) { $r.desktopRes } else { '?' }))
+        $warnSim = $(if ($sc.similar) { ' · ⚠ 与超分前几乎一样, 超分可能没有生效' } else { '' })
+        & $one $sc.after $r.label ('{0} FPS · 1% Low {1}{2}{3} · 桌面 {4}{5}' -f (F $p.displayedFps), (F $p.low1), $lat, $npu, $(if ($r.desktopRes) { $r.desktopRes } else { '?' }), $warnSim)
     }
     if ($figs.Count -eq 0) { return '' }
     return ('<h2>画面对比</h2><div class="legend">采集中途 (以及 npu-play 启动前) 对屏幕的截图, 看超分前后的画面差异; 每张图下方是该方式的帧率等关键数据。请确保几次测试停在同一场景, 否则差异可能来自画面内容。点击图片全屏查看, 再点一次返回。</div><div class="shots">' + ($figs -join '') + '</div>' +
@@ -1010,7 +1024,13 @@ function Invoke-Capture {
     $shots = [ordered]@{}
     if ($shotDone) { $c = Convert-ShotForReport $afterPng $dir0 'after'; if ($c) { $shots['after'] = $c } }
     elseif ($canShot -and $shotMsg) { Say 'WARN' ('没有截到画面: ' + $shotMsg) }
-    if ($ShotBefore -and $Mode -eq 'npuplay' -and (Test-Path -LiteralPath $ShotBefore)) { $c = Convert-ShotForReport $ShotBefore $dir0 'before'; if ($c) { $shots['before'] = $c } }
+    if ($ShotBefore -and $Mode -in 'npuplay', 'autosr' -and (Test-Path -LiteralPath $ShotBefore)) {
+        $c = Convert-ShotForReport $ShotBefore $dir0 'before'
+        if ($c) {
+            $shots['before'] = $c
+            if ($shotDone) { $df = Get-ShotDiff $ShotBefore $afterPng; if ($null -ne $df -and $df -lt 2.0) { $shots['similar'] = $true; Say 'WARN' '超分前后两张截图几乎一样: 超分可能没有生效 (Auto SR 的开关常需重启游戏才应用; npu-play 的叠加画面可能没有显示)。' } }
+        }
+    }
     Remove-Item -LiteralPath $afterPng -Force -ErrorAction SilentlyContinue
     if ($shots.Count -gt 0) { $rep['screenshots'] = $shots }
     $html = Save-ReportFiles $rep $dir0
@@ -1154,14 +1174,16 @@ function Invoke-Selftest {
             $dd = Join-Path $tmp $rp.id; New-Item -ItemType Directory -Force -Path $dd | Out-Null
             $pa = Join-Path $tmp ("fake-a$k.png"); New-FakePng $pa $k
             $sh = [ordered]@{ after = (Convert-ShotForReport $pa $dd 'after') }
-            if ($rp.mode -eq 'npuplay') { $pb = Join-Path $tmp 'fake-b.png'; New-FakePng $pb 5; $sh['before'] = (Convert-ShotForReport $pb $dd 'before') }
+            if ($rp.mode -in 'npuplay', 'autosr') { $pb = Join-Path $tmp ('fake-b' + $rp.mode + '.png'); New-FakePng $pb 5; $sh['before'] = (Convert-ShotForReport $pb $dd 'before') }
             $rp | Add-Member -NotePropertyName screenshots -NotePropertyValue $sh -Force
             $rp | Add-Member -NotePropertyName _dir -NotePropertyValue $dd -Force
             $k++
         }
         $hs = ConvertTo-Html5 @($c1, $c2, $c3) 0
         Check ($hs -match '<h2>画面对比</h2>' -and $hs -match 'data:image/jpeg;base64,' -and $hs -match 'data:image/png;base64,' -and $hs -match '超分前') '带截图的报告应有「画面对比」(含超分前 / JPEG / 裁剪)'
-        Check (([regex]::Matches($hs, '<figure>')).Count -eq 4) "应有 4 张图 (原生 / Auto SR / 超分前 / npu-play), 实际 $(([regex]::Matches($hs, '<figure>')).Count)"
+        Check (([regex]::Matches($hs, '<figure>')).Count -eq 5) "应有 5 张图 (原生 / Auto SR 前后 / npu-play 前后), 实际 $(([regex]::Matches($hs, '<figure>')).Count)"
+        $d0 = Get-ShotDiff (Join-Path $tmp 'fake-a0.png') (Join-Path $tmp 'fake-a0.png'); $d1 = Get-ShotDiff (Join-Path $tmp 'fake-a0.png') (Join-Path $tmp 'fake-bnpuplay.png')
+        Check ($null -ne $d0 -and $d0 -lt 0.5 -and $null -ne $d1 -and $d1 -gt 10) "截图差异检测: 相同 $d0 应接近 0, 不同 $d1 应明显大于 0"
         Check ($c1.screenshots.after.cw -eq 320 -and $c1.screenshots.after.ch -eq 180 -and $c1.screenshots.after.w -eq 1920) '裁剪应为 320x180, 原图 1920 宽'
         Check ((ConvertTo-Html5 @($c1) 0) -match '画面对比') '单份报告也应显示截图'
         $hn = ConvertTo-Html5 @($c1b = ($c1 | ConvertTo-Json -Depth 8 | ConvertFrom-Json)) 0

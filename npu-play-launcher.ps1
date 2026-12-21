@@ -752,7 +752,7 @@ function Get-ModeStepText([string]$mode, [string]$head, [string]$choices) {
         'autosr'  { $body = "1. 游戏里把分辨率降为 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动开启 (部分游戏需重启后才应用)' } else { '打开 设置 > 系统 > 屏幕 > 图形, 为该游戏开启「自动超分辨率」 (未校准, 启动器无法替你开关或确认)' }) + "`n3. 让游戏回到同一个测试场景" }
         'npuplay' { $body = "1. 游戏分辨率保持 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动关闭, 避免和 npu-play 叠加' } else { '把该游戏的「自动超分辨率」关掉, 否则会和 npu-play 叠加' }) + "`n3. 启动器会自动用 npu-play 缩放窗口「$($sel.Title)」, 采集结束后自动停止它" }
     }
-    $shot = $(if ($chkBShot.Checked) { "`n`n采集时会自动截取游戏画面放进报告" + $(if ($mode -eq 'npuplay') { ' (含 npu-play 启动前的「超分前」画面)' } else { '' }) + ', 请不要让其他窗口挡住游戏。' } else { '' })
+    $shot = $(if ($chkBShot.Checked) { "`n`n采集时会自动截取游戏画面放进报告" + $(if ($mode -eq 'npuplay') { ' (含 npu-play 启动前的「超分前」画面)' } elseif ($mode -eq 'autosr' -and $hasAuto) { ' (含 Auto SR 暂时关闭时的「超分前」画面, 采集前会短暂开关一次)' } else { '' }) + ', 请不要让其他窗口挡住游戏。' } else { '' })
     $tail = "`n`n点「是」后有 ${cnt} 秒倒计时, 请在倒计时内切回游戏; 随后先预热 ${warm}s, 再采集 ${sec}s。`n" + $choices
     return ($head + $body + $shot + $tail)
 }
@@ -848,6 +848,17 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
         $script:BenchCancelled = $true; Write-Log '已取消采集。'; return (Fail-Capture $suite)
     }
     Test-DesktopAfterCountdown
+    # Auto SR 的「超分前」画面: 已校准时, 先短暂关闭 Auto SR 截一张, 再开回来 (游戏不一定实时响应开关, 报告会检测前后两张是否几乎一样)
+    $script:ShotBefore = ''
+    if ($chkBShot.Checked -and $mode -eq 'autosr' -and $script:CurAutoSr -eq 'on' -and $script:AutoSrProfile) {
+        $gp = Resolve-GamePath $sel.Exe
+        if ((Set-AutoSr $script:AutoSrProfile $gp $false)) {
+            $until = (Get-Date).AddMilliseconds(2500); while ((Get-Date) -lt $until) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
+            $script:ShotBefore = Take-BenchShot 'before' $sel.Exe
+            [void](Set-AutoSr $script:AutoSrProfile $gp $true)
+            $until = (Get-Date).AddMilliseconds(2500); while ((Get-Date) -lt $until) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
+        }
+    }
     if ($mode -eq 'npuplay' -and $running.Count -eq 0) {
         if (-not (Test-Exe)) { return (Fail-Capture $suite) }
         if (-not $sel.Title) { [void][Windows.Forms.MessageBox]::Show("npu-play 没有运行, 且没有窗口标题可用于启动缩放。`n请先在「游戏进程」里从列表中选择该游戏 (带窗口标题), 或手动用「缩放上方选中窗口」启动 npu-play。", 'npu-play 启动器', 'OK', 'Information'); return (Fail-Capture $suite) }
