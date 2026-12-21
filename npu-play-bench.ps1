@@ -18,6 +18,7 @@
 .PARAMETER Warmup   采集前预热 (秒, 默认 10; Analyze 时仅在显式指定时裁掉 CSV 开头这么多秒)
 .PARAMETER Reports  Compare 用: 报告目录或 report.json 路径, 逗号分隔
 .PARAMETER Baseline Compare 用: 基准报告 (序号从 1 开始, 或报告标签/目录名片段); 默认取第一个 native 报告, 没有则取第一个
+.PARAMETER AutoSrState  采集 Auto SR 时启动器设置的开关状态: '' | on | off | manual (仅记录进报告, 供参考)
 
 .NOTES  退出码: 0 成功  2 参数/前置条件不满足  3 没有采到帧数据  4 PresentMon 不可用  5 对比失败
         日志最后一行固定为 "[RESULT] <退出码>"; 生成报告后输出一行 "[REPORT] <html 路径>"。
@@ -35,6 +36,7 @@ param(
     [string]$OutputRes = '',
     [string]$NpuPlayArgs = '',
     [string]$Notes = '',
+    [string]$AutoSrState = '',
     [string]$Csv = '',
     [string]$Reports = '',
     [string]$Baseline = '',
@@ -50,6 +52,11 @@ $inv  = [Globalization.CultureInfo]::InvariantCulture
 $utf8 = New-Object Text.UTF8Encoding($false)
 $script:Self = $MyInvocation.MyCommand.Path
 $script:Root = Split-Path -Parent $script:Self
+$AutoSrState = ([string]$AutoSrState).Trim().ToLowerInvariant()
+if ($AutoSrState -notin '', 'on', 'off', 'manual') { $AutoSrState = '' }
+# 可选的系统辅助库 (Get-DesktopMode 等); 不存在时退回 WMI
+$sysLib = Join-Path $script:Root 'npu-play-sys.ps1'
+if (Test-Path -LiteralPath $sysLib) { try { . $sysLib } catch { } }
 $DataDir = Join-Path $env:LOCALAPPDATA 'npu-play-launcher'
 if (-not $ReportsDir) { $ReportsDir = Join-Path $DataDir 'reports' }
 if (-not $LogFile) {
@@ -136,6 +143,35 @@ function Get-ProcStats($rows, [string]$app) {
     $stut = @($asc | Where-Object { $_ -gt 2 * $med }).Count
     $mode = ($r | Group-Object PresentMode | Sort-Object Count -Descending | Select-Object -First 1).Name
     $dispN = if ($hasDisp) { $disp } else { $r.Count }
+    # 时间线 (每 step 秒一个点, 最多约 120 点) 与 10 秒分段平均帧率的波动 (变异系数 %)
+    $durS = $sumMs / 1000.0
+    $step = [int][math]::Max(1, [math]::Ceiling($durS / 120.0))
+    $nb = [int][math]::Max(1, [math]::Ceiling($durS / $step))
+    $bCnt = New-Object 'int[]' $nb; $bMax = New-Object 'double[]' $nb
+    $nSeg = [int][math]::Floor($durS / 10.0)
+    $sCnt = $null; if ($nSeg -ge 2) { $sCnt = New-Object 'int[]' $nSeg }
+    $cum = 0.0
+    foreach ($fv in $ft) {
+        $cum += $fv
+        $ib = [int][math]::Min($nb - 1, [math]::Floor($cum / ($step * 1000.0)))
+        $bCnt[$ib]++; if ($fv -gt $bMax[$ib]) { $bMax[$ib] = $fv }
+        if ($sCnt) { $isg = [int][math]::Min($nSeg - 1, [math]::Floor($cum / 10000.0)); $sCnt[$isg]++ }
+    }
+    $nOut = $nb; $spanLast = $durS - ($nb - 1) * $step
+    if ($nb -gt 1 -and $spanLast -lt 0.5 * $step) { $nOut = $nb - 1 }   # 末尾不足半个桶的残段不画
+    $tlFps = New-Object 'double[]' $nOut; $tlMax = New-Object 'double[]' $nOut
+    for ($j = 0; $j -lt $nOut; $j++) {
+        $span = [double]$step; if ($j -eq $nb - 1) { $span = [math]::Max(0.001, $spanLast) }
+        $tlFps[$j] = [math]::Round($bCnt[$j] / $span, 2); $tlMax[$j] = [math]::Round($bMax[$j], 2)
+    }
+    $segCv = $null
+    if ($sCnt) {
+        $sf = New-Object 'double[]' $nSeg
+        for ($j = 0; $j -lt $nSeg; $j++) { $span = 10.0; if ($j -eq $nSeg - 1) { $span = $durS - 10.0 * ($nSeg - 1) }; $sf[$j] = $sCnt[$j] / $span }
+        $sm = ($sf | Measure-Object -Average).Average
+        $sv = 0.0; foreach ($q in $sf) { $sv += ($q - $sm) * ($q - $sm) }
+        if ($sm -gt 0) { $segCv = [math]::Round(100.0 * [math]::Sqrt($sv / $nSeg) / $sm, 2) }
+    }
     return [ordered]@{
         app = $app; pid = [string]($r[0].ProcessID); swapChain = [string]$sc.Name
         runtime = [string]$r[0].PresentRuntime; presentMode = [string]$mode
@@ -151,6 +187,8 @@ function Get-ProcStats($rows, [string]$app) {
         dropPct = [math]::Round(100.0 * ($r.Count - $dispN) / $r.Count, 2)
         latencyMs = $(if ($lat.Count -gt 0) { [math]::Round(($lat | Measure-Object -Average).Average, 2) } else { $null })
         gpuTimeMs = $(if ($gpu.Count -gt 0) { [math]::Round(($gpu | Measure-Object -Average).Average, 2) } else { $null })
+        segFpsCv = $segCv
+        timeline = [ordered]@{ step = $step; fps = @($tlFps); maxFt = @($tlMax) }
     }
 }
 
@@ -173,10 +211,15 @@ function Get-SystemInfo([string]$gameExe) {
         $ps = [Windows.Forms.SystemInformation]::PowerStatus
         $i.ac = [string]$ps.PowerLineStatus; $i.battery = [string][int]($ps.BatteryLifePercent * 100)
     } catch { }
-    try {
-        $v = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1
-        if ($v) { $i.display = '{0}x{1}@{2}Hz' -f $v.CurrentHorizontalResolution, $v.CurrentVerticalResolution, $v.CurrentRefreshRate }
-    } catch { }
+    $dm = $null
+    if (Get-Command Get-DesktopMode -ErrorAction SilentlyContinue) { try { $dm = Get-DesktopMode } catch { $dm = $null } }
+    if ($dm -and $dm.W -and $dm.H -and $dm.Hz) { $i.display = '{0}x{1}@{2}Hz' -f $dm.W, $dm.H, $dm.Hz }
+    else {
+        try {
+            $v = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1
+            if ($v) { $i.display = '{0}x{1}@{2}Hz' -f $v.CurrentHorizontalResolution, $v.CurrentVerticalResolution, $v.CurrentRefreshRate }
+        } catch { }
+    }
     return $i
 }
 # Auto SR 开关没有稳定的公开接口, 这里只把注册表里能看到的原始值记进报告, 不据此下结论
@@ -286,6 +329,15 @@ function New-Report($csvPath, [string]$mode, [string]$game, $counters, [double]$
     $primary = $gameSt; $primaryName = $game
     if ($mode -eq 'npuplay' -and $npuSt) { $primary = $npuSt; $primaryName = 'npu-play.exe' }
     if (-not $primary) { return $null }
+    # 帧率封顶检测: 帧率贴着刷新率 (或其一半) 且帧时间很稳 -> 多半被垂直同步 / 刷新率限制
+    $dispTxt = [string]$extra.system.display
+    $primary['cappedHz'] = $null
+    if ($dispTxt -match '@(\d+)Hz' -and $primary.ftAvg -gt 0 -and ($primary.ftStd / $primary.ftAvg) -lt 0.25) {
+        $hz = [double]$Matches[1]
+        foreach ($cand in @($hz, ($hz / 2.0))) {
+            if ($cand -gt 0 -and [math]::Abs($primary.fps - $cand) / $cand -le 0.03) { $primary['cappedHz'] = [math]::Round($cand, 1); break }
+        }
+    }
     $warn = New-Object System.Collections.Generic.List[string]
     if ($mode -eq 'npuplay' -and -not $npuSt) { $warn.Add('没有采到 npu-play.exe 的帧 (它的叠加窗口没有呈现?), 主指标退回为游戏进程。') }
     if ($mode -ne 'npuplay' -and $npuSt) { $warn.Add('采集期间 npu-play.exe 仍在呈现帧, 本次结果可能被它污染。') }
@@ -307,6 +359,9 @@ function New-Report($csvPath, [string]$mode, [string]$game, $counters, [double]$
         npuPlayArgs = $extra.npuPlayArgs; notes = $extra.notes
         system = $extra.system; autoSrHint = $extra.autoSr
         primaryProcess = $primaryName
+        primaryFallback = ($mode -eq 'npuplay' -and -not $npuSt)
+        autoSrState = [string]$extra.autoSrState
+        desktopRes = $(if ($dispTxt) { ($dispTxt -split '@')[0] } else { '' })
         primary = $primary; game_stats = $gameSt; npuplay_stats = $npuSt
         counters = $counters
         warnings = @($warn)
@@ -366,52 +421,131 @@ function Get-DeltaClass($delta, $m) {
     if ($r -lt 0) { return 'dn' }
     return 'n'
 }
-# 某指标表现最好的列下标 (数值差在容差内算并列); 无法判断优劣 / 全部持平 / 不足 2 个有效值时返回空
-function Get-BestIdx($vals, $m) {
+# 综合评分权重: 帧率类指标 (显示帧率 / 1% Low) 最重, 提交帧率与显示帧率重复, 不计分
+$MetricWeight = @{ 'primary.displayedFps' = 3.0; 'primary.low1' = 3.0; 'primary.low01' = 2.0; 'primary.ftP99' = 1.0; 'primary.ftP95' = 1.0
+                   'primary.stutterPct' = 1.0; 'primary.latencyMs' = 1.0; 'primary.dropPct' = 1.0; 'primary.ftAvg' = 1.0; 'primary.ftMax' = 0.5; 'primary.fps' = 0.0 }
+$FrameMetrics = @('primary.displayedFps', 'primary.ftAvg', 'primary.fps')   # 被刷新率封顶时失去区分度的指标
+function Fmt-Num($v, [string]$f = '0.#') { return ([double]$v).ToString($f, $inv) }
+# 噪声容差: max(3%, 2 x 各报告 10 秒分段帧率变异系数的最大值), 以相对比例表示; 旧报告没有 segFpsCv 按 0 处理
+function Get-MaxCv($reps) {
+    $mx = $null
+    foreach ($r in $reps) { $c = $r.primary.segFpsCv; if ($null -ne $c -and ($null -eq $mx -or [double]$c -gt $mx)) { $mx = [double]$c } }
+    return $mx
+}
+function Get-CompareTol($reps) {
+    $cv = Get-MaxCv $reps; if ($null -eq $cv) { $cv = 0.0 }
+    return [math]::Max(0.03, 2.0 * $cv / 100.0)
+}
+function Fmt-Pct([double]$tol) { return ([math]::Round($tol * 100.0, 1)).ToString('0.#', $inv) }
+# npu-play 报告没有采到 npu-play.exe 的帧、主指标退回为游戏进程 -> 数据不可靠 (旧报告没有 primaryFallback 字段, 按主进程推断)
+function Test-Unreliable($r) {
+    if ($null -ne $r.primaryFallback) { return [bool]$r.primaryFallback }
+    return ($r.mode -eq 'npuplay' -and $r.primaryProcess -ne 'npu-play.exe')
+}
+function Get-ShortLabels($reps) {
+    $cnt = @{}; foreach ($r in $reps) { $k = [string]$r.mode; $cnt[$k] = 1 + [int]$cnt[$k] }
+    $out = @()
+    foreach ($r in $reps) {
+        $s = ([string]$r.modeLabel) -replace '\s*[\(（].*$', ''
+        if (-not $s -or $cnt[[string]$r.mode] -gt 1) { $s = [string]$r.label }
+        $out += $s
+    }
+    return $out
+}
+# 某指标表现最好的列下标 (与最优值相差在容差内算并列; pp 类指标容差 0.5 pp); $skip = 不参与评分的列下标.
+# 无法判断优劣 / 全部并列 / 不足 2 个有效值时返回空 (即不标 ★)
+function Get-BestIdx($vals, $m, [double]$tol = 0.03, $skip = @()) {
     if ($null -eq $m.hb) { return @() }
-    $idx = @(); for ($k = 0; $k -lt $vals.Count; $k++) { if ($null -ne $vals[$k]) { $idx += $k } }
+    $skip = @($skip)
+    $idx = @(); for ($k = 0; $k -lt $vals.Count; $k++) { if ($null -ne $vals[$k] -and $skip -notcontains $k) { $idx += $k } }
     if ($idx.Count -lt 2) { return @() }
     $nums = @($idx | ForEach-Object { [double]$vals[$_] })
     $best = if ($m.hb) { ($nums | Measure-Object -Maximum).Maximum } else { ($nums | Measure-Object -Minimum).Minimum }
-    $tol = if ($m.pp) { 0.1 } else { [math]::Abs($best) * 0.005 }
-    $win = @($idx | Where-Object { [math]::Abs([double]$vals[$_] - $best) -le $tol })
+    $t = if ($m.pp) { 0.5 } else { [math]::Abs($best) * $tol }
+    $win = @($idx | Where-Object { [math]::Abs([double]$vals[$_] - $best) -le $t })
     if ($win.Count -ge $idx.Count) { return @() }
     return $win
 }
-# 综合结论: 统计每种方式在多少个可判断优劣的指标上领先
-function Get-Verdict($reps) {
+# 一句话白话总结: 每个非基准方式相对基准的 显示帧率 / 1% Low / 延迟 变化 (高 / 低 / 持平)
+function Get-VerdictSentence($reps, [int]$bi, [double]$tol, $short, $unrel) {
+    $items = @(@('primary.displayedFps', '帧率', '高', '低'), @('primary.low1', '1% Low ', '高', '低'), @('primary.latencyMs', '延迟', '高', '低'))
+    $sp = @()
+    for ($k = 0; $k -lt $reps.Count; $k++) {
+        if ($k -eq $bi) { continue }
+        if ($unrel -contains $k) { $sp += ($short[$k] + ' 的数据不可靠'); continue }
+        $parts = @()
+        foreach ($it in $items) {
+            $v = Get-Prop $reps[$k] $it[0]; $b = Get-Prop $reps[$bi] $it[0]
+            if ($null -eq $v -or $null -eq $b -or [double]$b -eq 0) { continue }
+            $pct = ([double]$v - [double]$b) / [double]$b
+            if ([math]::Abs($pct) -lt $tol) { $parts += ($it[1] + '持平') }
+            else { $parts += ($it[1] + $(if ($pct -gt 0) { $it[2] } else { $it[3] }) + ' ' + (F ([math]::Abs($pct) * 100.0) 1) + '%') }
+        }
+        if ($parts.Count -gt 0) { $sp += ($short[$k] + ' ' + ($parts -join '、')) }
+    }
+    if ($sp.Count -eq 0) { return '' }
+    return '相对 ' + $short[$bi] + ': ' + ($sp -join '; ') + '。'
+}
+# 综合结论: 按权重统计每种方式领先 (★) 的指标; 不可靠的报告不参与; 帧率全被刷新率封顶时帧率类指标不计分
+function Get-Verdict($reps, [int]$bi = 0) {
     $n = $reps.Count
-    $wins = New-Object 'int[]' $n
+    $tol = Get-CompareTol $reps
+    $short = @(Get-ShortLabels $reps)
+    $unrel = @(); $rel = @()
+    for ($k = 0; $k -lt $n; $k++) { if (Test-Unreliable $reps[$k]) { $unrel += $k } else { $rel += $k } }
+    # 是否被刷新率封顶
+    $capped = @(); $capHz = $null; $capAll = $false
+    foreach ($k in $rel) { $h = $reps[$k].primary.cappedHz; if ($null -ne $h) { $capped += $k; if ($null -eq $capHz -or [double]$h -gt $capHz) { $capHz = [double]$h } } }
+    if ($rel.Count -ge 2 -and $capped.Count -gt 0) {
+        if ($capped.Count -eq $rel.Count) { $capAll = $true }
+        else {
+            $fv = @($rel | ForEach-Object { Get-Prop $reps[$_] 'primary.displayedFps' } | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+            if ($fv.Count -ge 2) {
+                $fmax = ($fv | Measure-Object -Maximum).Maximum; $fmin = ($fv | Measure-Object -Minimum).Minimum
+                if ($fmax -gt 0 -and (($fmax - $fmin) / $fmax) -le $tol) { $capAll = $true }
+            }
+        }
+    }
+    $wins = New-Object 'int[]' $n; $score = New-Object 'double[]' $n
     $won = @(); for ($k = 0; $k -lt $n; $k++) { $won += ,(New-Object System.Collections.Generic.List[string]) }
-    $total = 0
+    $stars = @{}; $total = 0; $totalW = 0.0
     foreach ($m in $Metrics) {
         if ($null -eq $m.hb) { continue }
         $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
-        $bi = @(Get-BestIdx $vals $m)
-        if ($m.p -eq 'primary.fps') { continue }   # 与显示帧率重复, 不重复计分
-        if (@($vals | Where-Object { $null -ne $_ }).Count -ge 2) { $total++ }
-        foreach ($k in $bi) { $wins[$k]++; $won[$k].Add(($m.l -replace ' \(.*$', '')) }
+        $bidx = @(Get-BestIdx $vals $m $tol $unrel)
+        $stars[$m.p] = $bidx
+        $w = [double]$MetricWeight[$m.p]
+        if ($capAll -and $FrameMetrics -contains $m.p) { $w = 0.0 }
+        if ($w -le 0) { continue }
+        if (@($rel | Where-Object { $null -ne $vals[$_] }).Count -ge 2) { $total++; $totalW += $w }
+        foreach ($k in $bidx) { $wins[$k]++; $score[$k] += $w; $won[$k].Add(($m.l -replace ' \(.*$', '')) }
     }
-    $lines = New-Object System.Collections.Generic.List[string]
-    $max = ($wins | Measure-Object -Maximum).Maximum
-    $tops = @(); for ($k = 0; $k -lt $n; $k++) { if ($wins[$k] -eq $max) { $tops += $k } }
-    $head = ''
-    if ($max -eq 0) { $head = '各方式在所有指标上基本持平, 没有明显更好的一方。' }
-    elseif ($tops.Count -eq 1) { $head = '综合表现最好: ' + $reps[$tops[0]].label + ' (在 ' + $total + ' 项可比较指标中领先 ' + $max + ' 项)。' }
-    else { $head = '综合表现并列最好: ' + (($tops | ForEach-Object { $reps[$_].label }) -join ' / ') + ' (各领先 ' + $max + ' 项, 共 ' + $total + ' 项可比较指标)。' }
-    # 显示帧率基本相同 -> 多半被刷新率 / 垂直同步限制
-    $fv = @($reps | ForEach-Object { Get-Prop $_ 'primary.displayedFps' } | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+    $head = ''; $tops = @()
+    if ($rel.Count -lt 2) { $head = '可靠的报告不足 2 份, 无法给出综合结论。' }
+    else {
+        $sorted = @($rel | ForEach-Object { $score[$_] } | Sort-Object -Descending)
+        $top = [double]$sorted[0]; $second = [double]$sorted[1]; $thr = 0.15 * $totalW
+        if ($top -le 0) { $head = '综合表现: 各方式在所有可比较指标上基本持平 (差异在噪声范围内), 没有明显更好的一方。' }
+        elseif (($top - $second) -lt $thr) {
+            $tops = @($rel | Where-Object { ($top - $score[$_]) -lt $thr })
+            $head = '综合表现并列 / 差距不大: ' + (($tops | ForEach-Object { $reps[$_].label }) -join ' / ') + ' (加权领先分最高 ' + (Fmt-Num $top) + ' / 满分 ' + (Fmt-Num $totalW) + ', 与其余方式相差不到 15%)。'
+        } else {
+            $tops = @($rel | Where-Object { $score[$_] -eq $top })
+            $head = '综合表现最好: ' + $reps[$tops[0]].label + ' (加权领先分 ' + (Fmt-Num $top) + ' / ' + (Fmt-Num $totalW) + ', 领先 ' + $wins[$tops[0]] + ' 项)。'
+        }
+    }
+    if ($capAll) { $head = '各方式帧率都被刷新率 (' + (Fmt-Num $capHz) + ' Hz) 封顶, 本场景测不出帧率差异; 以下只比较 1% Low / 延迟 / 卡顿。 ' + $head }
+    $unrelText = @(); foreach ($k in $unrel) { $unrelText += ($short[$k] + ' 的数据是游戏进程的帧, 不是 npu-play 输出画面的帧, 结论不可靠') }
+    if ($unrelText.Count -gt 0) { $head += ' ' + (($unrelText | ForEach-Object { $_ + '。' }) -join ' ') }
     $capNote = ''
-    if ($fv.Count -ge 2) {
-        $fmax = ($fv | Measure-Object -Maximum).Maximum; $fmin = ($fv | Measure-Object -Minimum).Minimum
-        if ($fmax -gt 0 -and (($fmax - $fmin) / $fmax) -lt 0.01) { $capNote = '各方式平均帧率基本相同 (可能被刷新率 / 垂直同步限制), 流畅度差异主要看 1% Low 和帧时间。' }
-    }
+    if (-not $capAll -and $capped.Count -gt 0) { $capNote = (($capped | ForEach-Object { $short[$_] }) -join ' / ') + ' 的帧率被刷新率 (' + (Fmt-Num $capHz) + ' Hz) 封顶, 它们的真实渲染能力可能更高, 帧率项不能反映上限。' }
     $per = @()
     for ($k = 0; $k -lt $n; $k++) {
         $t = if ($won[$k].Count -gt 0) { ($won[$k] -join '、') } else { '无' }
-        $per += [pscustomobject]@{ label = $reps[$k].label; wins = $wins[$k]; items = $t }
+        $per += [pscustomobject]@{ label = $reps[$k].label; wins = $wins[$k]; score = $score[$k]; items = $t; unreliable = ($unrel -contains $k) }
     }
-    return [pscustomobject]@{ head = $head; per = $per; capNote = $capNote; total = $total; wins = $wins; tops = $tops }
+    return [pscustomobject]@{ head = $head; sentence = (Get-VerdictSentence $reps $bi $tol $short $unrel); per = $per; capNote = $capNote; total = $total; wins = $wins; tops = $tops
+                              stars = $stars; tol = $tol; capAll = $capAll; capHz = $capHz; unreliable = $unrel; short = $short }
 }
 
 function Select-Baseline($reps, [string]$spec) {
@@ -425,18 +559,110 @@ function Select-Baseline($reps, [string]$spec) {
 }
 function Get-CompareNotes($reps) {
     $n = New-Object System.Collections.Generic.List[string]
+    $tol = Get-CompareTol $reps
+    $normRes = { param($t) ([string]$t).ToLowerInvariant() -replace '\s*[x×*]\s*', 'x' -replace '\s+', '' }
+    foreach ($r in $reps) { if (Test-Unreliable $r) { $n.Add('[' + $r.label + '] npu-play 的数据是游戏进程的帧, 不是 npu-play 输出画面的帧, 结论不可靠 (没有采到 npu-play.exe 的帧, 它的叠加窗口可能没有呈现)。该方式仍列在表中, 但不参与 ★ 评分和综合结论。') } }
     $games = @($reps | ForEach-Object { $_.game.process } | Sort-Object -Unique)
     if ($games.Count -gt 1) { $n.Add('报告来自不同游戏 (' + ($games -join ', ') + '), 对比没有意义。') }
     $outs = @($reps | ForEach-Object { $_.outputRes } | Where-Object { $_ } | Sort-Object -Unique)
     if ($outs.Count -gt 1) { $n.Add('输出分辨率不一致 (' + ($outs -join ', ') + '), 画面像素数不同, 帧率不可直接比较。') }
+    $dres = @($reps | ForEach-Object { ([string]$_.system.display -split '@')[0] } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($reps.Count -gt 1 -and $dres.Count -gt 1) { $n.Add('各报告采集时的桌面 (显示器) 分辨率不一致 (' + ($dres -join ' / ') + '), 画面像素数不同, 帧率不可直接比较, 请统一后重测。') }
+    foreach ($r in $reps) {
+        $dr = ([string]$r.system.display -split '@')[0]
+        if ($dr -and $r.outputRes -and (& $normRes $dr) -ne (& $normRes $r.outputRes)) { $n.Add('[' + $r.label + '] 采集时桌面分辨率 (' + $dr + ') 与声明的输出分辨率 (' + $r.outputRes + ') 不一致, 请确认设置是否正确。') }
+    }
     $sys = @($reps | ForEach-Object { '{0}|{1}|{2}' -f $_.system.build, $_.system.npuDriver, $_.system.host } | Sort-Object -Unique)
     if ($sys.Count -gt 1) { $n.Add('报告来自不同系统版本 / NPU 驱动 / 机器。') }
     $pw = @($reps | ForEach-Object { '{0}/{1}' -f $_.system.ac, $_.system.power } | Sort-Object -Unique)
     if ($pw.Count -gt 1) { $n.Add('采集时的供电 / 电源模式不一致 (' + ($pw -join ' ; ') + ')。') }
     $modes = @($reps | ForEach-Object { $_.mode })
-    if (@($modes | Sort-Object -Unique).Count -lt $modes.Count) { $n.Add('有相同方式的报告, 请确认是有意重复对比。') }
+    $dupMode = (@($modes | Sort-Object -Unique).Count -lt $modes.Count)
+    if ($dupMode) { $n.Add('有相同方式的报告, 请确认是有意重复对比。') }
+    foreach ($r in $reps) {
+        if ($r.mode -ne 'npuplay') { continue }
+        if ([string]$r.npuPlayArgs -match '--compare(?![\w-])') { $n.Add('[' + $r.label + '] npu-play 开着「启动即分屏对比」(--compare), 会带来额外开销, 性能结果偏低。') }
+        if ([string]$r.npuPlayArgs -match '--no-temporal(?![\w-])') { $n.Add('[' + $r.label + '] 提示: npu-play 参数含 --no-temporal (关闭时域稳定), 与默认设置的开销不同, 仅供留意。') }
+    }
+    if ($reps.Count -gt 1 -and -not $dupMode) {
+        $cv = Get-MaxCv $reps
+        $n.Add('每种方式只采集一次; ' + $(if ($null -ne $cv) { '本次帧率波动约 ±' + (Fmt-Num $cv) + '% (取各报告 10 秒分段帧率变异系数的最大值), ' } else { '本次没有帧率波动数据 (旧报告或采集不足 20 秒), ' }) + '差距小于 ' + (Fmt-Pct $tol) + '% 的项请不要当作真实差异。')
+    }
     foreach ($r in $reps) { foreach ($w in @($r.warnings)) { if ($w) { $n.Add("[$($r.label)] $w") } } }
     return @($n)
+}
+
+# 每份报告的 帧率波动 / 封顶 说明 (用于「采集环境」)
+function Get-NoiseLine($r) {
+    $cv = $r.primary.segFpsCv
+    $t = if ($null -ne $cv) { '帧率波动 (约 10 秒分段平均帧率的变异系数) ' + (F $cv 1) + '%' } else { '帧率波动: 未知 (旧报告或采集不足 20 秒)' }
+    $h = $r.primary.cappedHz
+    $t += $(if ($null -ne $h) { '; 帧率被刷新率封顶 (' + (Fmt-Num $h) + ' Hz)' } else { '; 未检测到刷新率封顶' })
+    if ($r.mode -eq 'autosr' -and ($r.autoSrState -eq 'on' -or $r.autoSrState -eq 'off')) { $t += '; Auto SR 开关: 由启动器设为 ' + $(if ($r.autoSrState -eq 'on') { '开' } else { '关' }) }
+    return $t
+}
+function Get-LegendText($tol, [bool]$html) {
+    $tx = '数值相差 ' + (Fmt-Pct $tol) + '% 以内算并列 (容差 = 3% 与 2 倍帧率波动中较大者; 百分点类指标 0.5 pp 以内算并列); 全部并列的指标不标 ★。'
+    return $tx
+}
+
+# ------------------------------------------------------------ 折线图 (内联 SVG)
+function Get-RepColors($reps) {
+    $base = @{ native = '#8aa398'; autosr = '#4aa3ff'; npuplay = '#1ec8a5' }
+    $more = @('#f5c542', '#ff6b6b', '#c58cff', '#ff9f43', '#6bd6ff', '#9be15d')
+    $used = @{}; $cols = @(); $ei = 0
+    foreach ($r in $reps) {
+        $mk = [string]$r.mode
+        if ($base.ContainsKey($mk) -and -not $used.ContainsKey($mk)) { $cols += $base[$mk]; $used[$mk] = $true }
+        else { $cols += $more[$ei % $more.Count]; $ei++ }
+    }
+    return $cols
+}
+function New-TimelineSvg($reps, [string]$key, [string]$title) {
+    $cols = @(Get-RepColors $reps)
+    $series = @()
+    for ($i = 0; $i -lt $reps.Count; $i++) {
+        $tl = $reps[$i].primary.timeline
+        if ($null -eq $tl) { continue }
+        $arr = @($tl.$key | ForEach-Object { [double]$_ })
+        if ($arr.Count -eq 0) { continue }
+        $stp = [double]$tl.step; if ($stp -le 0) { $stp = 1.0 }
+        $series += ,@{ i = $i; step = $stp; vals = $arr; color = $cols[$i] }
+    }
+    if ($series.Count -eq 0) { return '' }
+    $e = { param($t) [Net.WebUtility]::HtmlEncode([string]$t) }
+    $W = 900; $H = 220; $L = 56; $Rr = 14; $T = 14; $B = 30
+    $pw = $W - $L - $Rr; $ph = $H - $T - $B
+    $xmax = 1.0; $ymax = 0.0
+    foreach ($s in $series) {
+        $xm = $s.vals.Count * $s.step; if ($xm -gt $xmax) { $xmax = $xm }
+        foreach ($v in $s.vals) { if ($v -gt $ymax) { $ymax = $v } }
+    }
+    $ymax = [math]::Max(1.0, [math]::Ceiling($ymax * 1.05))
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append('<h3>' + (& $e $title) + '</h3><div class="legend">')
+    foreach ($s in $series) { [void]$sb.Append('<span style="color:' + $s.color + ';margin-right:16px">━ ' + (& $e $reps[$s.i].label) + '</span>') }
+    [void]$sb.Append('</div>')
+    [void]$sb.Append('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + $W + ' ' + $H + '" width="' + $W + '" height="' + $H + '" style="background:#0c1512;border:1px solid #243832;max-width:100%" font-family="Segoe UI,sans-serif" font-size="11">')
+    foreach ($fr in 0, 0.5, 1) {
+        $y = $T + $ph * (1 - $fr)
+        [void]$sb.Append('<line x1="' + $L + '" y1="' + (F $y 1) + '" x2="' + ($W - $Rr) + '" y2="' + (F $y 1) + '" stroke="#243832" stroke-width="1"/>')
+        [void]$sb.Append('<text x="' + ($L - 6) + '" y="' + (F ($y + 4) 1) + '" fill="#8aa398" text-anchor="end">' + (Fmt-Num ($ymax * $fr) '0.#') + '</text>')
+        $xv = $xmax * $fr; $x = $L + $pw * $fr
+        [void]$sb.Append('<text x="' + (F $x 1) + '" y="' + ($H - 10) + '" fill="#8aa398" text-anchor="' + $(if ($fr -eq 0) { 'start' } elseif ($fr -eq 1) { 'end' } else { 'middle' }) + '">' + (Fmt-Num $xv '0.#') + ' s</text>')
+    }
+    foreach ($s in $series) {
+        $pts = @()
+        for ($j = 0; $j -lt $s.vals.Count; $j++) {
+            $x = $L + $pw * (($j + 0.5) * $s.step) / $xmax
+            $y = $T + $ph * (1 - [math]::Min($s.vals[$j], $ymax) / $ymax)
+            $pts += ((F $x 1) + ',' + (F $y 1))
+        }
+        if ($pts.Count -ge 2) { [void]$sb.Append('<polyline fill="none" stroke="' + $s.color + '" stroke-width="1.6" stroke-linejoin="round" points="' + ($pts -join ' ') + '"/>') }
+        else { $xy = $pts[0] -split ','; [void]$sb.Append('<circle cx="' + $xy[0] + '" cy="' + $xy[1] + '" r="3" fill="' + $s.color + '"/>') }
+    }
+    [void]$sb.Append('</svg>')
+    return $sb.ToString()
 }
 
 function ConvertTo-Md($reps, [int]$bi) {
@@ -444,18 +670,23 @@ function ConvertTo-Md($reps, [int]$bi) {
     $title = if ($reps.Count -gt 1) { 'npu-play 性能对比报告' } else { 'npu-play 性能报告' }
     [void]$sb.AppendLine("# $title"); [void]$sb.AppendLine()
     [void]$sb.AppendLine(('游戏: {0}   生成: {1}   工具: {2}' -f $reps[0].game.process, (Get-Date -Format 'yyyy-MM-dd HH:mm'), "npu-play-launcher $Version")); [void]$sb.AppendLine()
+    $v = $null
     if ($reps.Count -gt 1) {
-        $v = Get-Verdict $reps
+        $v = Get-Verdict $reps $bi
         [void]$sb.AppendLine('## 综合结论'); [void]$sb.AppendLine()
+        if ($v.sentence) { [void]$sb.AppendLine('**' + $v.sentence + '**'); [void]$sb.AppendLine() }
         [void]$sb.AppendLine('**' + $v.head + '**'); [void]$sb.AppendLine()
-        foreach ($pp in $v.per) { [void]$sb.AppendLine(('- {0}: 领先 {1} 项{2}' -f $pp.label, $pp.wins, $(if ($pp.wins -gt 0) { ' — ' + $pp.items } else { '' }))) }
+        foreach ($pp in $v.per) {
+            if ($pp.unreliable) { [void]$sb.AppendLine(('- {0}: 数据不可靠, 不参与评分' -f $pp.label)) }
+            else { [void]$sb.AppendLine(('- {0}: 领先 {1} 项{2}' -f $pp.label, $pp.wins, $(if ($pp.wins -gt 0) { ' — ' + $pp.items } else { '' }))) }
+        }
         if ($v.capNote) { [void]$sb.AppendLine('- ' + $v.capNote) }
         [void]$sb.AppendLine('- 只比较性能, 不含画质; Auto SR / npu-play 先用较低分辨率渲染再放大, 画质请自行观察。')
         [void]$sb.AppendLine(); [void]$sb.AppendLine('## 指标'); [void]$sb.AppendLine()
-        [void]$sb.AppendLine('括号内为相对基准的变化: ▲ = 比基准高, ▼ = 比基准低; ★ = 该指标表现最好 (帧率越高越好; 帧时间 / 延迟 / 卡顿越低越好, 相差 0.5% 以内算并列)。'); [void]$sb.AppendLine()
+        [void]$sb.AppendLine('括号内为相对基准的变化: ▲ = 比基准高, ▼ = 比基准低; ★ = 该指标表现最好 (帧率越高越好; 帧时间 / 延迟 / 卡顿越低越好), ' + (Get-LegendText $v.tol $false)); [void]$sb.AppendLine()
     }
     $hdr = '| 指标 |'; $sep = '|---|'
-    for ($i = 0; $i -lt $reps.Count; $i++) { $hdr += ' ' + $reps[$i].label + $(if ($i -eq $bi -and $reps.Count -gt 1) { ' (基准)' } else { '' }) + ' |'; $sep += '---:|' }
+    for ($i = 0; $i -lt $reps.Count; $i++) { $hdr += ' ' + $reps[$i].label + $(if ($i -eq $bi -and $reps.Count -gt 1) { ' (基准)' } else { '' }) + $(if ($reps.Count -gt 1 -and $v.unreliable -contains $i) { ' (⚠ 数据不可靠)' } else { '' }) + ' |'; $sep += '---:|' }
     [void]$sb.AppendLine($hdr); [void]$sb.AppendLine($sep)
     $row = '| 方式 |'; foreach ($r in $reps) { $row += ' ' + $r.modeLabel + ' |' }; [void]$sb.AppendLine($row)
     $row = '| 渲染→输出分辨率 |'; foreach ($r in $reps) { $row += ' {0}→{1} |' -f $(if ($r.renderRes) { $r.renderRes } else { '?' }), $(if ($r.outputRes) { $r.outputRes } else { '?' }) }; [void]$sb.AppendLine($row)
@@ -463,7 +694,7 @@ function ConvertTo-Md($reps, [int]$bi) {
         $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
         if (@($vals | Where-Object { $null -ne $_ }).Count -eq 0) { continue }
         $row = '| ' + $m.l + ' |'
-        $bestIdx = @(); if ($reps.Count -gt 1) { $bestIdx = @(Get-BestIdx $vals $m) }
+        $bestIdx = @(); if ($reps.Count -gt 1 -and $v.stars.ContainsKey($m.p)) { $bestIdx = @($v.stars[$m.p]) }
         for ($i = 0; $i -lt $reps.Count; $i++) {
             $cell = F $vals[$i] $m.d
             if ($bestIdx -contains $i) { $cell = '★ ' + $cell }
@@ -472,7 +703,7 @@ function ConvertTo-Md($reps, [int]$bi) {
         }
         [void]$sb.AppendLine($row)
     }
-    if ($reps.Count -gt 1) { $row = '| ★ 领先指标数 |'; for ($i = 0; $i -lt $reps.Count; $i++) { $row += ' {0} / {1} |' -f $v.wins[$i], $v.total }; [void]$sb.AppendLine($row) }
+    if ($reps.Count -gt 1) { $row = '| ★ 领先指标数 |'; for ($i = 0; $i -lt $reps.Count; $i++) { $row += $(if ($v.unreliable -contains $i) { ' - |' } else { ' {0} / {1} |' -f $v.wins[$i], $v.total }) }; [void]$sb.AppendLine($row) }
     [void]$sb.AppendLine()
     $notes = Get-CompareNotes $reps
     if ($notes.Count -gt 0) { [void]$sb.AppendLine('## 注意'); foreach ($n in $notes) { [void]$sb.AppendLine("- $n") }; [void]$sb.AppendLine() }
@@ -481,6 +712,7 @@ function ConvertTo-Md($reps, [int]$bi) {
         $s = $r.system
         [void]$sb.AppendLine(('- **{0}**: {1} / {2} (build {3}) / NPU 驱动 {4} / 显示 {5} / 电源 {6} {7}% {8}' -f $r.label, $s.cpu, $s.os, $s.build, $s.npuDriver, $s.display, $s.ac, $s.battery, $s.power))
         [void]$sb.AppendLine(('  - 采集 {0}s (预热 {1}s), 主指标进程 {2}, 呈现模式 {3}{4}' -f $r.durationSec, $r.warmupSec, $r.primaryProcess, $r.primary.presentMode, $(if ($r.npuPlayArgs) { ', npu-play 参数: ' + $r.npuPlayArgs } else { '' })))
+        [void]$sb.AppendLine('  - ' + (Get-NoiseLine $r))
         if ($r.mode -eq 'autosr' -and ($r.autoSrHint.global -or $r.autoSrHint.app)) { [void]$sb.AppendLine(('  - Auto SR 相关注册表原始值 (仅供参考): 全局 `{0}` 应用 `{1}`' -f $r.autoSrHint.global, $r.autoSrHint.app)) }
         if ($r.notes) { [void]$sb.AppendLine("  - 备注: $($r.notes)") }
     }
@@ -492,17 +724,23 @@ function ConvertTo-Html5($reps, [int]$bi) {
     $sb = New-Object Text.StringBuilder
     $title = if ($reps.Count -gt 1) { 'npu-play 性能对比报告' } else { 'npu-play 性能报告' }
     [void]$sb.Append('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + (& $e $title) + '</title><style>')
-    [void]$sb.Append('body{background:#0b1210;color:#e8f2ec;font:14px "Segoe UI",sans-serif;margin:24px}h1{color:#1ec8a5;font-size:22px}h2{color:#1ec8a5;font-size:16px;margin-top:28px}')
+    [void]$sb.Append('body{background:#0b1210;color:#e8f2ec;font:14px "Segoe UI",sans-serif;margin:24px}h1{color:#1ec8a5;font-size:22px}h2{color:#1ec8a5;font-size:16px;margin-top:28px}h3{color:#8aa398;font-size:14px;margin:16px 0 4px}')
     [void]$sb.Append('table{border-collapse:collapse;background:#12201c}th,td{border:1px solid #243832;padding:6px 12px;text-align:right}th:first-child,td:first-child{text-align:left}th{color:#1ec8a5;background:#0e1a16}')
     [void]$sb.Append('.up{color:#ff6b6b}.dn{color:#3dd68c}.n{color:#8aa398}.d{font-size:12px;margin-left:6px}.best{background:#143a2e;font-weight:600}.star{color:#f5c542;margin-right:4px}.sum{background:#12201c;border:1px solid #243832;border-left:4px solid #1ec8a5;padding:12px 18px;margin:16px 0;max-width:980px}.sum .big{font-size:16px;font-weight:600;color:#e8f2ec}.sum li{margin:4px 0}.legend{font-size:12px;color:#8aa398;margin:8px 0}.warn{color:#e6b84d}.muted{color:#8aa398}')
     [void]$sb.Append('.bar{height:14px;background:#1ec8a5;border-radius:2px;min-width:2px}.barbg{background:#0c1512;border:1px solid #243832;width:420px}.lab{width:380px;display:inline-block;overflow:hidden;text-overflow:ellipsis}.row{margin:6px 0;white-space:nowrap}.row>*{vertical-align:middle}')
     [void]$sb.Append('code{background:#0a100e;padding:1px 5px}li{margin:3px 0}</style></head><body>')
     [void]$sb.Append('<h1>' + (& $e $title) + '</h1><div class="muted">游戏: ' + (& $e $reps[0].game.process) + ' &nbsp;·&nbsp; 生成: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ' &nbsp;·&nbsp; ' + (& $e "npu-play-launcher $Version") + '</div>')
     # 综合结论
+    $v = $null
     if ($reps.Count -gt 1) {
-        $v = Get-Verdict $reps
-        [void]$sb.Append('<div class="sum"><div class="big">' + (& $e $v.head) + '</div><ul>')
-        foreach ($pp in $v.per) { [void]$sb.Append('<li><b>' + (& $e $pp.label) + '</b>: 领先 ' + $pp.wins + ' 项' + $(if ($pp.wins -gt 0) { ' — ' + (& $e $pp.items) } else { '' }) + '</li>') }
+        $v = Get-Verdict $reps $bi
+        [void]$sb.Append('<div class="sum">')
+        if ($v.sentence) { [void]$sb.Append('<div class="big">' + (& $e $v.sentence) + '</div>') }
+        [void]$sb.Append('<div class="big"' + $(if ($v.sentence) { ' style="margin-top:8px"' } else { '' }) + '>' + (& $e $v.head) + '</div><ul>')
+        foreach ($pp in $v.per) {
+            if ($pp.unreliable) { [void]$sb.Append('<li class="warn"><b>' + (& $e $pp.label) + '</b>: 数据不可靠, 不参与评分</li>') }
+            else { [void]$sb.Append('<li><b>' + (& $e $pp.label) + '</b>: 领先 ' + $pp.wins + ' 项' + $(if ($pp.wins -gt 0) { ' — ' + (& $e $pp.items) } else { '' }) + '</li>') }
+        }
         if ($v.capNote) { [void]$sb.Append('<li class="warn">' + (& $e $v.capNote) + '</li>') }
         if (@(Get-CompareNotes $reps).Count -gt 0) { [void]$sb.Append('<li class="warn">下方「注意」列出了测试条件不一致的地方, 结论仅供参考。</li>') }
         [void]$sb.Append('<li class="muted">只比较性能, 不含画质; Auto SR / npu-play 先用较低分辨率渲染再放大, 画质请自行观察。</li></ul></div>')
@@ -520,9 +758,9 @@ function ConvertTo-Html5($reps, [int]$bi) {
     }
     # 表格
     [void]$sb.Append('<h2>指标</h2>')
-    if ($reps.Count -gt 1) { [void]$sb.Append('<div class="legend">括号里的百分比是相对基准的变化: <span class="up">红色 = 比基准高 (+)</span>, <span class="dn">绿色 = 比基准低 (−)</span>, 灰色 = 持平。<span class="star">★</span>表示该指标表现最好 (帧率越高越好; 帧时间、延迟、卡顿越低越好), 数值相差 0.5% 以内算并列。</div>') }
+    if ($reps.Count -gt 1) { [void]$sb.Append('<div class="legend">括号里的百分比是相对基准的变化: <span class="up">红色 = 比基准高 (+)</span>, <span class="dn">绿色 = 比基准低 (−)</span>, 灰色 = 持平。<span class="star">★</span>表示该指标表现最好 (帧率越高越好; 帧时间、延迟、卡顿越低越好), ' + (& $e (Get-LegendText $v.tol $true)) + '</div>') }
     [void]$sb.Append('<table><tr><th>指标</th>')
-    for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<th>' + (& $e $reps[$i].label) + $(if ($i -eq $bi -and $reps.Count -gt 1) { '<br><span class="muted">(基准)</span>' } else { '' }) + '</th>') }
+    for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<th>' + (& $e $reps[$i].label) + $(if ($i -eq $bi -and $reps.Count -gt 1) { '<br><span class="muted">(基准)</span>' } else { '' }) + $(if ($reps.Count -gt 1 -and $v.unreliable -contains $i) { '<br><span class="warn">⚠ 数据不可靠</span>' } else { '' }) + '</th>') }
     [void]$sb.Append('</tr><tr><td>方式</td>'); foreach ($r in $reps) { [void]$sb.Append('<td>' + (& $e $r.modeLabel) + '</td>') }
     [void]$sb.Append('</tr><tr><td>渲染→输出分辨率</td>'); foreach ($r in $reps) { [void]$sb.Append('<td>' + (& $e ('{0}→{1}' -f $(if ($r.renderRes) { $r.renderRes } else { '?' }), $(if ($r.outputRes) { $r.outputRes } else { '?' }))) + '</td>') }
     [void]$sb.Append('</tr>')
@@ -530,7 +768,7 @@ function ConvertTo-Html5($reps, [int]$bi) {
         $vals = @($reps | ForEach-Object { Get-Prop $_ $m.p })
         if (@($vals | Where-Object { $null -ne $_ }).Count -eq 0) { continue }
         [void]$sb.Append('<tr><td>' + (& $e $m.l) + '</td>')
-        $bestIdx = @(); if ($reps.Count -gt 1) { $bestIdx = @(Get-BestIdx $vals $m) }
+        $bestIdx = @(); if ($reps.Count -gt 1 -and $v.stars.ContainsKey($m.p)) { $bestIdx = @($v.stars[$m.p]) }
         for ($i = 0; $i -lt $reps.Count; $i++) {
             $cell = & $e (F $vals[$i] $m.d)
             $isBest = ($bestIdx -contains $i)
@@ -542,18 +780,22 @@ function ConvertTo-Html5($reps, [int]$bi) {
     }
     if ($reps.Count -gt 1) {
         [void]$sb.Append('<tr><td><b>★ 领先指标数</b></td>')
-        for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<td><b>' + $v.wins[$i] + ' / ' + $v.total + '</b></td>') }
+        for ($i = 0; $i -lt $reps.Count; $i++) { [void]$sb.Append('<td><b>' + $(if ($v.unreliable -contains $i) { '-' } else { '' + $v.wins[$i] + ' / ' + $v.total }) + '</b></td>') }
         [void]$sb.Append('</tr>')
     }
     [void]$sb.Append('</table>')
+    # 随时间变化 (旧报告没有时间线数据时不画)
+    $c1 = New-TimelineSvg $reps 'fps' '帧率随时间变化 (每个点 = 一段时间内的平均 FPS)'
+    $c2 = New-TimelineSvg $reps 'maxFt' '最大帧时间随时间变化 (ms, 越低越好; 尖峰 = 卡顿)'
+    if ($c1 -or $c2) { [void]$sb.Append('<h2>随时间变化</h2>' + $c1 + $c2) }
     # 条形图
     foreach ($bm in @(@('primary.displayedFps', '显示帧率 FPS'), @('primary.low1', '1% Low FPS'))) {
-        $vals = @($reps | ForEach-Object { $v = Get-Prop $_ $bm[0]; if ($null -eq $v) { 0.0 } else { [double]$v } })
-        $mx = ($vals | Measure-Object -Maximum).Maximum; if (-not $mx -or $mx -le 0) { continue }
+        $bv = @($reps | ForEach-Object { $x = Get-Prop $_ $bm[0]; if ($null -eq $x) { 0.0 } else { [double]$x } })
+        $mx = ($bv | Measure-Object -Maximum).Maximum; if (-not $mx -or $mx -le 0) { continue }
         [void]$sb.Append('<h2>' + (& $e $bm[1]) + '</h2>')
         for ($i = 0; $i -lt $reps.Count; $i++) {
-            $w = [int][math]::Round(100.0 * $vals[$i] / $mx)
-            [void]$sb.Append('<div class="row"><span class="lab">' + (& $e $reps[$i].label) + '</span><span class="barbg" style="display:inline-block"><div class="bar" style="width:' + $w + '%"></div></span> <b>' + (F $vals[$i] 1) + '</b></div>')
+            $w = [int][math]::Round(100.0 * $bv[$i] / $mx)
+            [void]$sb.Append('<div class="row"><span class="lab">' + (& $e $reps[$i].label) + '</span><span class="barbg" style="display:inline-block"><div class="bar" style="width:' + $w + '%"></div></span> <b>' + (F $bv[$i] 1) + '</b></div>')
         }
     }
     $notes = Get-CompareNotes $reps
@@ -562,7 +804,8 @@ function ConvertTo-Html5($reps, [int]$bi) {
     foreach ($r in $reps) {
         $s = $r.system
         [void]$sb.Append('<li><b>' + (& $e $r.label) + '</b>: ' + (& $e ('{0} / {1} (build {2}) / NPU 驱动 {3} / 显示 {4} / 电源 {5} {6}% {7}' -f $s.cpu, $s.os, $s.build, $s.npuDriver, $s.display, $s.ac, $s.battery, $s.power)) + '<br><span class="muted">' +
-            (& $e ('采集 {0}s (预热 {1}s), 主指标进程 {2}, 呈现模式 {3}{4}{5}' -f $r.durationSec, $r.warmupSec, $r.primaryProcess, $r.primary.presentMode, $(if ($r.npuPlayArgs) { ', npu-play 参数: ' + $r.npuPlayArgs } else { '' }), $(if ($r.notes) { ', 备注: ' + $r.notes } else { '' }))) + '</span></li>')
+            (& $e ('采集 {0}s (预热 {1}s), 主指标进程 {2}, 呈现模式 {3}{4}{5}' -f $r.durationSec, $r.warmupSec, $r.primaryProcess, $r.primary.presentMode, $(if ($r.npuPlayArgs) { ', npu-play 参数: ' + $r.npuPlayArgs } else { '' }), $(if ($r.notes) { ', 备注: ' + $r.notes } else { '' }))) + '<br>' +
+            (& $e (Get-NoiseLine $r)) + '</span></li>')
     }
     [void]$sb.Append('</ul><p class="muted">帧数据: Intel PresentMon; 占用率: Windows 性能计数器 (NPU 占用为 Compute 引擎的估算值)。</p></body></html>')
     return $sb.ToString()
@@ -620,7 +863,7 @@ function Invoke-Analyze {
     if (-not $Game) { Say 'FAIL' '请用 -Game 指定游戏进程名 (如 MadMax.exe)。'; Finish 2 }
     $trim = 0; if ($PSBoundParameters.ContainsKey('Warmup')) { $trim = $Warmup }
     $extra = @{ label = $Label; renderRes = $RenderRes; outputRes = $OutputRes; seconds = $Seconds; warmup = $Warmup; npuPlayArgs = $NpuPlayArgs; notes = $Notes
-                gameTitle = $GameTitle; gamePath = ''; system = (Get-SystemInfo $Game); autoSr = (Get-AutoSrHint ''); warnings = @('由已有 CSV 分析得到 (未包含 GPU / NPU / CPU 占用率)。') }
+                gameTitle = $GameTitle; gamePath = ''; system = (Get-SystemInfo $Game); autoSr = (Get-AutoSrHint ''); autoSrState = $AutoSrState; warnings = @('由已有 CSV 分析得到 (未包含 GPU / NPU / CPU 占用率)。') }
     $rep = New-Report $Csv $Mode $Game ([ordered]@{ available = $false }) $trim $extra
     if (-not $rep) { Say 'FAIL' "CSV 中没有 $Game 的有效帧数据。"; Finish 3 }
     $dir = Join-Path $ReportsDir $rep.id
@@ -688,7 +931,7 @@ function Invoke-Capture {
     $counters = Get-CounterSummary $samples.ToArray() $gamePids $npuPids
     if (-not $counters.available) { Say 'WARN' '没有读到 GPU / CPU 占用率计数器, 报告里将缺少占用率。' }
     $extra = @{ label = $Label; renderRes = $RenderRes; outputRes = $OutputRes; seconds = $Seconds; warmup = $Warmup; npuPlayArgs = $NpuPlayArgs; notes = $Notes
-                gameTitle = $GameTitle; gamePath = $gamePath; system = $sys; autoSr = $hint; warnings = @() }
+                gameTitle = $GameTitle; gamePath = $gamePath; system = $sys; autoSr = $hint; autoSrState = $AutoSrState; warnings = @() }
     $rep = New-Report $csv $Mode $Game $counters 0 $extra
     if (-not $rep) {
         Say 'FAIL' "采集到的数据里没有 $Game 的有效帧 (游戏是否在呈现画面? 是否被最小化?)。"
@@ -729,10 +972,12 @@ function Invoke-Selftest {
         @{ mode = 'autosr';  render = '1280x720';  out = '1920x1080'; procs = @(@{ app = 'MadMax.exe'; pid = 100; sc = '0xA'; ft = 19.2; jitter = 3; spikeEvery = 450; dropEvery = 0 }) },
         @{ mode = 'npuplay'; render = '1280x720';  out = '1920x1080'; procs = @(@{ app = 'MadMax.exe'; pid = 100; sc = '0xA'; ft = 14.0; jitter = 3; spikeEvery = 0; dropEvery = 0 }, @{ app = 'npu-play.exe'; pid = 200; sc = '0xB'; ft = 25.0; jitter = 8; spikeEvery = 200; dropEvery = 20 }, @{ app = 'npu-play.exe'; pid = 200; sc = '0xC'; ft = 500.0; jitter = 1; spikeEvery = 0; dropEvery = 0; n = 100 }) }
     )
+    $siBase = Get-SystemInfo 'MadMax.exe'
+    function Copy-Sys([string]$display) { $c = [ordered]@{}; foreach ($k in $siBase.Keys) { $c[$k] = $siBase[$k] }; $c.display = $display; return $c }
     $dirs = @(); $ok = $true
     foreach ($s in $specs) {
         $c = Join-Path $tmp ($s.mode + '.csv'); New-FakeCsv $c $s.procs
-        $extra = @{ label = ''; renderRes = $s.render; outputRes = $s.out; seconds = 60; warmup = 10; npuPlayArgs = ''; notes = ''; gameTitle = 'Mad Max'; gamePath = ''; system = (Get-SystemInfo 'MadMax.exe'); autoSr = (Get-AutoSrHint ''); warnings = @() }
+        $extra = @{ label = ''; renderRes = $s.render; outputRes = $s.out; seconds = 60; warmup = 10; npuPlayArgs = ''; notes = ''; gameTitle = 'Mad Max'; gamePath = ''; system = (Copy-Sys '1920x1080@144Hz'); autoSr = (Get-AutoSrHint ''); autoSrState = ''; warnings = @() }
         $rep = New-Report $c $s.mode 'MadMax.exe' ([ordered]@{ available = $true; samples = 3; gpu3dPct = (Get-Series @(50, 60, 55)); gpu3dGamePct = (Get-Series @(40, 50, 45)); npuPct = (Get-Series @(0, 30, 20)); cpuPct = (Get-Series @(30, 35, 33)) }) 0 $extra
         if (-not $rep) { Say 'FAIL' "自检: $($s.mode) 报告生成失败"; $ok = $false; continue }
         $d = Join-Path $script:ReportsDir $rep.id; $html = Save-ReportFiles $rep $d; $dirs += $d
@@ -758,10 +1003,106 @@ function Invoke-Selftest {
         if ($md -notmatch '显示帧率 FPS' -or $md -notmatch '\([▲▼]?[+-]\d' -or $html -notmatch 'class="d (up|dn)"' -or $html -notmatch 'class="best"' -or $html -notmatch '综合表现' -or $md -notmatch '## 综合结论') { Say 'FAIL' '自检: 对比输出缺少预期内容 (指标行 / 增减百分比 / 着色)'; $ok = $false }
         $bi2 = Select-Baseline $reps 'autosr'
         if ($reps[$bi2].mode -ne 'autosr') { Say 'FAIL' '自检: 按标签选择基准失败'; $ok = $false }
+        $v0 = Get-Verdict $reps $bi
+        if ($v0.sentence -notmatch '^相对 原生: ' -or $v0.sentence -notmatch 'Auto SR ' -or $v0.sentence -notmatch 'npu-play ' -or $md -notmatch '相对 原生' -or $html -notmatch '相对 原生') { Say 'FAIL' "自检: 一句话总结缺失或格式不对: $($v0.sentence)"; $ok = $false }
+        if ($v0.capAll -or $v0.unreliable.Count -ne 0) { Say 'FAIL' '自检: 主对比不应出现封顶 / 不可靠'; $ok = $false }
+        if ($html -notmatch '相差 3% 以内算并列' -or $md -notmatch '相差 3% 以内算并列') { Say 'FAIL' '自检: 图例应写明容差 3%'; $ok = $false }
         Write-Host $md
     }
+
+    # ------------------------------------------------ 新逻辑自检
+    $script:stOk = $true
+    function Check([bool]$cond, [string]$msg) { if (-not $cond) { Say 'FAIL' ('自检: ' + $msg); $script:stOk = $false } }
+    function New-TestRep([string]$name, [string]$mode, $procs, [string]$display, [string]$npuArgs) {
+        $c = Join-Path $tmp ($name + '.csv'); New-FakeCsv $c $procs
+        $extra = @{ label = ''; renderRes = '1280x720'; outputRes = '1920x1080'; seconds = 30; warmup = 0; npuPlayArgs = $npuArgs; notes = ''; gameTitle = 'Mad Max'; gamePath = ''; system = (Copy-Sys $display); autoSr = (Get-AutoSrHint ''); autoSrState = ''; warnings = @() }
+        $r = New-Report $c $mode 'MadMax.exe' ([ordered]@{ available = $false }) 0 $extra
+        if (-not $r) { return $null }
+        $d = Join-Path $tmp $name; [void](Save-ReportFiles $r $d)
+        return @(Read-Reports $d)[0]
+    }
+    # (0) 容差 / 并列判定单元
+    $mf = @{ p = 'x'; hb = $true; pp = $false }; $ml = @{ p = 'x'; hb = $false; pp = $false }; $mp = @{ p = 'x'; hb = $false; pp = $true }
+    Check ((@(Get-BestIdx @(100.0, 102.0, 80.0) $mf 0.03)) -join ',' -eq '0,1') 'BestIdx: 102 与 100 在 3% 内应并列, 80 落后'
+    Check (@(Get-BestIdx @(100.0, 102.0, 101.0) $mf 0.03).Count -eq 0) 'BestIdx: 全部并列不应标星'
+    Check ((@(Get-BestIdx @(10.0, 12.0, 11.9) $ml 0.03)) -join ',' -eq '0') 'BestIdx: 越低越好'
+    Check ((@(Get-BestIdx @(1.0, 1.4, 3.0) $mp 0.5)) -join ',' -eq '0,1') 'BestIdx: pp 指标 0.5 pp 内并列'
+    Check ((@(Get-BestIdx @(100.0, 100.0, 50.0) $mf 0.03 @(0))) -join ',' -eq '1') 'BestIdx: 被排除的列不参与'
+    $fk = @([pscustomobject]@{ primary = [pscustomobject]@{ segFpsCv = 5.0 } }, [pscustomobject]@{ primary = [pscustomobject]@{ } })
+    Check ([math]::Abs((Get-CompareTol $fk) - 0.10) -lt 1e-9) 'CompareTol: CV 5% -> 10%'
+    Check ([math]::Abs((Get-CompareTol @([pscustomobject]@{ primary = [pscustomobject]@{ } })) - 0.03) -lt 1e-9) 'CompareTol: 旧报告 -> 3%'
+    Check (Test-Unreliable ([pscustomobject]@{ mode = 'npuplay'; primaryProcess = 'MadMax.exe' })) 'Test-Unreliable: 旧报告按主进程推断'
+    # (iii) 时间线: 1 个点 / 多个点 (<=120) / 短采集 CV 为空
+    $gm = @{ app = 'MadMax.exe'; pid = 100; sc = '0xA'; ft = 16.6667; jitter = 0.2; spikeEvery = 0; dropEvery = 0; n = 1300 }
+    $np = @{ app = 'npu-play.exe'; pid = 200; sc = '0xB'; ft = 16.6667; jitter = 0.2; spikeEvery = 0; dropEvery = 0; n = 1300 }
+    $cs = Join-Path $tmp 'short.csv'; New-FakeCsv $cs @(@{ app = 'MadMax.exe'; pid = 1; sc = '0x1'; ft = 16.6667; jitter = 0; spikeEvery = 0; dropEvery = 0; n = 40 })
+    $st1 = Get-ProcStats @(Import-Csv -LiteralPath $cs) 'MadMax.exe'
+    Check (@($st1.timeline.fps).Count -eq 1 -and @($st1.timeline.maxFt).Count -eq 1) '短采集应只有 1 个时间线点'
+    Check ((ConvertTo-Json $st1.timeline -Compress) -match '"fps":\[' -and (ConvertTo-Json $st1.timeline -Compress) -match '"maxFt":\[') '单元素时间线必须序列化为 JSON 数组'
+    Check ($null -eq $st1.segFpsCv) '不足 20 秒的采集 segFpsCv 应为空'
+    $cl = Join-Path $tmp 'long.csv'; New-FakeCsv $cl @(@{ app = 'MadMax.exe'; pid = 1; sc = '0x1'; ft = 100.0; jitter = 0; spikeEvery = 0; dropEvery = 0; n = 3000 })
+    $stl = Get-ProcStats @(Import-Csv -LiteralPath $cl) 'MadMax.exe'
+    Check ($stl.timeline.step -eq 3 -and @($stl.timeline.fps).Count -ge 99 -and @($stl.timeline.fps).Count -le 120) "300 秒采集应 step=3 且不超过 120 点 (实际 step=$($stl.timeline.step), n=$(@($stl.timeline.fps).Count))"
+    Check ([math]::Abs(@($stl.timeline.fps)[10] - 10.0) -lt 0.5) '10 FPS 恒定帧率的时间线应约为 10'
+    Check ($null -ne $stl.segFpsCv -and $stl.segFpsCv -lt 1) '恒定帧率的 segFpsCv 应接近 0'
+    # (i) 三种方式都约 60 FPS + 60Hz 显示 -> 封顶
+    $c1 = New-TestRep 'cap-native' 'native' @($gm) '1920x1080@60Hz' ''
+    $c2 = New-TestRep 'cap-autosr' 'autosr' @($gm) '1920x1080@60Hz' ''
+    $c3 = New-TestRep 'cap-npu' 'npuplay' @($gm, $np) '1920x1080@60Hz' ''
+    if (-not $c1 -or -not $c2 -or -not $c3) { Say 'FAIL' '自检: 封顶场景报告生成失败'; $script:stOk = $false }
+    else {
+        $cr = @($c1, $c2, $c3)
+        Check ($c1.primary.cappedHz -eq 60 -and $c3.primary.cappedHz -eq 60) "应检测到 60Hz 封顶 (cappedHz=$($c1.primary.cappedHz))"
+        Check ($null -ne $c1.primary.segFpsCv -and $c1.primary.segFpsCv -lt 3) 'segFpsCv 应存在且很小'
+        Check ($c1.primaryFallback -eq $false -and $c1.desktopRes -eq '1920x1080') 'primaryFallback / desktopRes 字段'
+        $vc = Get-Verdict $cr 0
+        Check ($vc.capAll -and $vc.head -match '封顶') "封顶时结论应说明被刷新率封顶: $($vc.head)"
+        $mdc = ConvertTo-Md $cr 0; $htc = ConvertTo-Html5 $cr 0
+        Check ($mdc -match '封顶' -and $htc -match '封顶') '封顶说明应出现在 MD / HTML'
+        Check ($mdc -match '帧率波动' -and $mdc -match '刷新率封顶') 'MD 采集环境应有波动 / 封顶行'
+        # (iii) 图表
+        $tn = @($c1.primary.timeline.fps).Count
+        Check ($tn -ge 1 -and $tn -le 120 -and @($c1.primary.timeline.maxFt).Count -eq $tn) "时间线点数应在 1..120 (实际 $tn)"
+        Check ($htc -match '<svg' -and $htc -match '<polyline' -and $htc -match '#8aa398' -and $htc -match '#4aa3ff' -and $htc -match '#1ec8a5') 'HTML 应含 SVG 折线图及三种颜色'
+        Check ((ConvertTo-Html5 @($c1) 0) -match '<svg') '单报告 HTML 也应有图表'
+        Check (($mdc -notmatch '<svg')) 'Markdown 不应含图表'
+        # 旧报告 (无时间线) 不画图
+        $old = @($c1, $c2) | ForEach-Object { $o = $_ | ConvertTo-Json -Depth 8 | ConvertFrom-Json; $o.primary.PSObject.Properties.Remove('timeline'); $o.primary.PSObject.Properties.Remove('segFpsCv'); $o }
+        Check ((ConvertTo-Html5 @($old) 0) -notmatch '<svg') '没有时间线数据的旧报告不应画图'
+        # (iv) 桌面分辨率不一致
+        $c2b = @(Read-Reports (Join-Path $tmp 'cap-autosr'))[0]; $c2b.system.display = '2048x1152@60Hz'
+        $nd = @(Get-CompareNotes @($c1, $c2b))
+        Check (@($nd | Where-Object { $_ -match '桌面.*分辨率不一致' }).Count -eq 1) '两份报告桌面分辨率不同应有提示'
+        Check (@($nd | Where-Object { $_ -match '声明的输出分辨率' }).Count -eq 1) '桌面分辨率与声明的输出分辨率不同应有提示'
+        Check (@(Get-CompareNotes $cr | Where-Object { $_ -match '桌面.*分辨率' }).Count -eq 0) '分辨率一致时不应有桌面分辨率提示'
+        Check (@(Get-CompareNotes $cr | Where-Object { $_ -match '每种方式只采集一次.*3%' }).Count -eq 1) '应提示每种方式只采集一次及容差'
+        # (v) --compare
+        $c3b = @(Read-Reports (Join-Path $tmp 'cap-npu'))[0]; $c3b.npuPlayArgs = '--compare --no-temporal'
+        $nc = @(Get-CompareNotes @($c1, $c3b))
+        Check (@($nc | Where-Object { $_ -match '启动即分屏对比' }).Count -eq 1) '--compare 应提示额外开销'
+        Check (@($nc | Where-Object { $_ -match '--no-temporal' }).Count -eq 1) '--no-temporal 应有提示'
+        Check (@(Get-CompareNotes $cr | Where-Object { $_ -match '启动即分屏对比|--no-temporal' }).Count -eq 0) '没有这些参数时不应提示'
+        # autoSrState
+        $c2c = @(Read-Reports (Join-Path $tmp 'cap-autosr'))[0]; $c2c.autoSrState = 'on'
+        Check ((ConvertTo-Md @($c1, $c2c) 0) -match 'Auto SR 开关: 由启动器设为 开') 'autoSrState=on 应写入采集环境'
+        # (ii) npu-play 没有 npu-play.exe 帧 -> 回退为游戏进程, 不可靠
+        $fb = New-TestRep 'fb-npu' 'npuplay' @($gm) '1920x1080@60Hz' ''
+        Check ($fb -and $fb.primaryFallback -eq $true -and $fb.primaryProcess -eq 'MadMax.exe') 'npuplay 无 npu-play.exe 帧时 primaryFallback 应为 true'
+        if ($fb) {
+            $fr = @($c1, $c2, $fb)
+            $vf = Get-Verdict $fr 0
+            Check ($vf.unreliable.Count -eq 1 -and $vf.unreliable[0] -eq 2 -and $vf.wins[2] -eq 0) '不可靠的报告应被排除出评分'
+            Check ($vf.head -match '游戏进程的帧, 不是 npu-play 输出画面的帧, 结论不可靠') "结论应点名不可靠: $($vf.head)"
+            $nf = @(Get-CompareNotes $fr)
+            Check ($nf.Count -gt 0 -and $nf[0] -match '游戏进程的帧') '不可靠提示应排在注意事项最前'
+            Check ((ConvertTo-Md $fr 0) -match '不可靠' -and (ConvertTo-Html5 $fr 0) -match '不可靠') 'MD / HTML 应显示不可靠'
+            # 两个 native + 一个不可靠: 不可靠的列不应拿 ★
+            $vs = Get-Verdict @($c1, $fb) 0
+            Check ($vs.head -match '不足 2 份') '可靠报告不足 2 份时应说明'
+        }
+    }
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    if ($ok) { Write-Output 'SELFTEST PASS'; exit 0 }
+    if ($ok -and $script:stOk) { Write-Output 'SELFTEST PASS'; exit 0 }
     Write-Output 'SELFTEST FAIL'; exit 1
 }
 

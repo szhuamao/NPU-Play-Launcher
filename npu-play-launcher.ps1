@@ -56,6 +56,21 @@ $script:BenchKind  = ''        # capture | compare
 $script:Suite      = $null     # 一键测试三种方式的流程状态
 $script:CmpChecked = 0         # 「报告对比」页当前勾选的报告数
 $script:CmpLoading = $false
+$script:CmpAll     = @()       # 报告对比页: 全部报告 / 勾选状态 (按目录) / 筛选文字
+$script:CmpSel     = @{}
+$script:CmpFilter  = ''
+$script:AutoSrProfile = $null  # 「校准 Auto SR」学到的开关写法 (没校准则为 $null)
+$script:AutoSrSnap = $null     # 测试开始前 Auto SR 相关注册表值的快照 (结束后原样写回)
+$script:AutoSrPath = ''
+$script:CurAutoSr  = 'manual'  # 本次采集的 Auto SR 状态: on | off | manual
+$script:DeskOrig   = $null     # 测试前的桌面分辨率 (结束后恢复)
+$script:NoCompareForBench = $false   # 本次测试临时忽略「启动即分屏对比」
+$script:BenchStart = $null; $script:BenchWarm = 0; $script:BenchSec = 0
+$script:Counting   = $false    # 采集前倒计时中
+$script:CountCancel = $false
+$script:BenchCancelled = $false
+$script:LastSuite  = $null     # 上次未完成的一键测试: game / done / reports
+. (Join-Path $script:Root 'npu-play-sys.ps1')
 $script:BenchLog   = ''
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $script:Version = '0.0.0'
@@ -397,6 +412,7 @@ function Start-BenchProc([string]$kind, [string[]]$benchArgs) {
     $script:BenchKind = $kind
     try { $script:BenchProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -WindowStyle Hidden -PassThru }
     catch { Write-Log ('启动失败: ' + $_.Exception.Message); $script:BenchKind = ''; return $false }
+    if ($kind -eq 'capture') { $script:BenchStart = Get-Date; $script:BenchWarm = [int]$numBWarm.Value; $script:BenchSec = [int]$numBSec.Value } else { $script:BenchStart = $null }
     Update-State
     return $true
 }
@@ -408,6 +424,162 @@ function Ask-Box([string]$text, [string]$buttons, [string]$icon, [string]$autoAn
     try { return [string][Windows.Forms.MessageBox]::Show($form, $text, 'npu-play 启动器', $buttons, $icon) }
     finally { $form.TopMost = $false }
 }
+# ---- 测试环境: 进度 / 倒计时 / 桌面分辨率 / Auto SR / 预检
+function Get-BenchProgress([double]$elapsed, [int]$warm, [int]$sec) {
+    $tot = [math]::Max(1, $warm + $sec)
+    $frac = [math]::Min(0.98, [math]::Max(0.0, $elapsed / $tot))
+    if ($elapsed -lt $warm) { $txt = '预热 {0:N0}/{1}s' -f $elapsed, $warm }
+    elseif ($elapsed -lt $warm + $sec) { $txt = '采集 {0:N0}/{1}s' -f ($elapsed - $warm), $sec }
+    else { $txt = '正在整理数据并生成报告...' }
+    return [pscustomobject]@{ Frac = $frac; Text = $txt }
+}
+function Set-BenchProgressUi([double]$frac, [string]$text) {
+    $pnlBFill.Width = [int][math]::Round($pnlBTrack.Width * [math]::Max(0.0, [math]::Min(1.0, $frac)))
+    if ($lblBProg.Text -ne $text) { $lblBProg.Text = $text }
+}
+function Update-BenchProgress {
+    if ($script:Counting) { return }
+    if ($script:BenchProc -and $script:BenchKind -eq 'capture' -and $script:BenchStart) {
+        $p = Get-BenchProgress (((Get-Date) - $script:BenchStart).TotalSeconds) $script:BenchWarm $script:BenchSec
+        $pre = ''
+        if ($script:Suite -and $script:Suite.Idx -ge 0) { $pre = '步骤 {0}/{1} · {2}: ' -f ($script:Suite.Idx + 1), $script:Suite.Modes.Count, $script:BenchModeNames[$script:Suite.Modes[$script:Suite.Idx]] }
+        Set-BenchProgressUi $p.Frac ($pre + $p.Text + ' (估算, 请保持游戏在前台)')
+    } elseif ($script:BenchProc -and $script:BenchKind -eq 'compare') { Set-BenchProgressUi 0.98 '正在生成对比报告...' }
+    elseif (-not $script:Suite) { Set-BenchProgressUi 0 '空闲' }
+}
+# 倒计时给用户时间切回游戏; 返回 $false 表示被「停止」取消
+function Wait-Countdown([int]$sec, [string]$what) {
+    if ($env:NPU_SUITE_AUTOYES -or $sec -le 0) { return $true }
+    $script:Counting = $true; $script:CountCancel = $false; Update-State
+    $end = (Get-Date).AddSeconds($sec)
+    try {
+        while ($true) {
+            $left = ($end - (Get-Date)).TotalSeconds
+            if ($left -le 0 -or $script:CountCancel) { break }
+            Set-BenchProgressUi (1.0 - $left / $sec) ('{0}: {1:N0} 秒后开始, 请现在切回游戏 ...' -f $what, [math]::Ceiling($left))
+            [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100
+        }
+    } finally { $script:Counting = $false }
+    $cancel = $script:CountCancel; $script:CountCancel = $false
+    Update-State
+    return (-not $cancel)
+}
+# 把桌面分辨率设为输出分辨率 (仅本次会话), 记下原值供 Restore-BenchEnv 恢复. 返回 $false = 用户选择放弃
+function Enter-BenchDesktop {
+    if (-not $chkBDesk.Checked) { return $true }
+    $r = Set-DesktopRes $txtBOut.Text.Trim()
+    if (-not $r.ok) {
+        Write-Log ('! ' + $r.msg)
+        return ((Ask-Box ($r.msg + "`n`n仍按当前桌面分辨率继续吗? (几种方式的输出分辨率可能不一致)") 'YesNo' 'Warning' 'Yes') -eq 'Yes')
+    }
+    Write-Log $r.msg
+    if ($r.changed) {
+        if (-not $script:DeskOrig) { $script:DeskOrig = $r.orig }
+        $end = (Get-Date).AddMilliseconds(1800); while ((Get-Date) -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 60 }
+    }
+    return $true
+}
+# 按校准结果自动开 / 关 Auto SR; 返回 on | off | manual (manual = 没校准或没成功, 需要用户手动)
+function Prepare-AutoSr([string]$mode) {
+    if (-not $script:AutoSrProfile) { return 'manual' }
+    $want = ($mode -eq 'autosr')
+    $sel = Get-BenchSel; $path = Resolve-GamePath $sel.Exe
+    if (-not $path -and $script:AutoSrProfile.target -eq 'app') { Write-Log '读不到游戏的程序路径, Auto SR 请手动设置。'; return 'manual' }
+    if (-not $script:AutoSrSnap) { $script:AutoSrSnap = Get-GpuPrefRaw $path; $script:AutoSrPath = $path }
+    $ok = $false
+    try { $ok = Set-AutoSr $script:AutoSrProfile $path $want } catch { Write-Log ('Auto SR 写入失败: ' + $_.Exception.Message) }
+    if ($ok) {
+        Write-Log ('Auto SR 已由启动器设为「{0}」 (注册表已读回确认; 部分游戏需要重启后才会应用)。' -f $(if ($want) { '开' } else { '关' }))
+        return $(if ($want) { 'on' } else { 'off' })
+    }
+    Write-Log 'Auto SR 自动设置没有生效, 请手动设置。'
+    return 'manual'
+}
+function Restore-BenchEnv {
+    if ($script:DeskOrig) {
+        $ok = Restore-DesktopRes $script:DeskOrig
+        Write-Log $(if ($ok) { '桌面分辨率已恢复。' } else { '! 桌面分辨率没能自动恢复, 请在 设置 > 系统 > 屏幕 里手动改回。' })
+        $script:DeskOrig = $null
+    }
+    if ($script:AutoSrSnap) {
+        Restore-GpuPrefRaw $script:AutoSrSnap $script:AutoSrPath
+        Write-Log 'Auto SR 开关已恢复到测试前的状态。'
+        $script:AutoSrSnap = $null
+    }
+    $script:NoCompareForBench = $false
+}
+function Fail-Capture([bool]$suite) { if (-not $suite) { Restore-BenchEnv }; return $false }
+# 采集前检查: Errors 必须修正, Warns 只提醒, CompareOn = npu-play 的「启动即分屏对比」开着
+function Get-BenchPrecheck([string]$mode, [bool]$suite) {
+    $err = @(); $warn = @()
+    $sel = Get-BenchSel
+    if (-not $sel.Exe) { $err += '请先启动游戏, 点「刷新」, 然后在「游戏进程」里选择它。' }
+    elseif (-not (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($sel.Exe)) -ErrorAction SilentlyContinue)) { $err += ('没有找到正在运行的 {0}, 请先启动游戏并进入测试场景。' -f $sel.Exe) }
+    $o = ConvertFrom-ResText $txtBOut.Text; $rr = ConvertFrom-ResText $txtBRender.Text
+    if (-not $o) { $err += '输出分辨率格式不对 (应为 1920x1080)。' }
+    if ($mode -ne 'native' -or $suite) {
+        if (-not $rr) { $err += '渲染分辨率格式不对 (应为 1280x720)。' }
+        elseif ($o -and $rr.W -ge $o.W -and $rr.H -ge $o.H) { $warn += '渲染分辨率不小于输出分辨率, 超分没有意义 (Auto SR / npu-play 要用更低的渲染分辨率)。' }
+        elseif ($o -and [math]::Abs($rr.W / $rr.H - $o.W / $o.H) -gt 0.02) { $warn += '渲染分辨率和输出分辨率的宽高比不同, 画面会被拉伸或留黑边。' }
+    }
+    if ($o) {
+        $dm = Get-DesktopMode
+        if ($dm -and ($dm.W -ne $o.W -or $dm.H -ne $o.H)) {
+            if (-not $chkBDesk.Checked) { $warn += ('当前桌面分辨率 {0} 与输出分辨率 {1} 不一致, 几种方式的对比可能不公平 (可勾选「自动设置桌面分辨率」)。' -f $dm.Text, $o.Text) }
+            elseif ((Get-DesktopModeList) -notcontains $o.Text) { $warn += ('显示器不支持 {0}, 无法自动设置桌面分辨率, 将按当前的 {1} 测试。' -f $o.Text, $dm.Text) }
+        }
+    }
+    return @{ Errors = $err; Warns = $warn; CompareOn = [bool]($chkCompare.Checked -and ($mode -eq 'npuplay' -or $suite)) }
+}
+# 上次未完成的一键测试: 返回 @{ Dirs; Done; Left } 或 $null
+function Get-ResumeInfo($ls, [string]$exe) {
+    if (-not $ls -or [string]$ls.game -ne $exe) { return $null }
+    $dirs = @($ls.reports | Where-Object { $_ }); $done = @($ls.done | Where-Object { $_ })
+    if ($dirs.Count -eq 0 -or $dirs.Count -ne $done.Count) { return $null }
+    $okd = @(); $okm = @()
+    for ($i = 0; $i -lt $dirs.Count; $i++) { if (Test-Path -LiteralPath ([IO.Path]::Combine([string]$dirs[$i], 'report.json'))) { $okd += $dirs[$i]; $okm += $done[$i] } }
+    if ($okd.Count -eq 0) { return $null }
+    $left = @('native', 'autosr', 'npuplay' | Where-Object { $okm -notcontains $_ })
+    if ($left.Count -eq 0) { return $null }
+    return @{ Dirs = $okd; Done = $okm; Left = $left }
+}
+function Update-AutoSrLabel {
+    if ($script:AutoSrProfile) {
+        $lblBAuto.Text = 'Auto SR 开关: 已校准, 测试时自动开 / 关, 结束后恢复原状态'; $lblBAuto.ForeColor = $T.pass; $btnBCal.Text = '重新校准 Auto SR'
+    } else {
+        $lblBAuto.Text = 'Auto SR 开关: 未校准, 需手动开关。点「校准 Auto SR」让启动器学会后可自动切换'; $lblBAuto.ForeColor = $T.muted; $btnBCal.Text = '校准 Auto SR'
+    }
+}
+# 校准: 让用户在 Windows 设置里把该游戏的 Auto SR 各切一次, 对比注册表差异, 学到开关的写法
+function Invoke-AutoSrCalibration {
+    if ($script:BenchProc -or $script:Suite) { return }
+    $sel = Get-BenchSel
+    $path = $(if ($sel.Exe) { Resolve-GamePath $sel.Exe } else { '' })
+    if (-not $path) { [void][Windows.Forms.MessageBox]::Show("请先启动游戏, 点「刷新」并在「游戏进程」里选中它, 再校准 (需要读取它的程序路径)。", 'npu-play 启动器', 'OK', 'Information'); return }
+    $m1 = "校准只需做一次, 让启动器学会 Windows 把「自动超分辨率」存在哪里。`n`n第 1 步: 点「确定」后会打开 设置 > 系统 > 屏幕 > 图形。找到这个游戏 (没有就点「添加桌面应用」选下面的文件), 把它的「自动超分辨率」设为【关闭】, 然后回到这里点「确定」。`n`n$path"
+    if ([Windows.Forms.MessageBox]::Show($m1, 'npu-play 启动器 - 校准 Auto SR (1/2)', 'OKCancel', 'Information') -ne 'OK') { return }
+    try { Start-Process 'ms-settings:display-advancedgraphics' } catch { }
+    if ([Windows.Forms.MessageBox]::Show("请在设置里把该游戏的「自动超分辨率」设为【关闭】。`n设好后点「确定」。", 'npu-play 启动器 - 校准 Auto SR (1/2)', 'OKCancel', 'Information') -ne 'OK') { return }
+    $off = Get-GpuPrefRaw $path
+    if ([Windows.Forms.MessageBox]::Show("第 2 步: 现在把同一个游戏的「自动超分辨率」设为【开启】。`n设好后点「确定」。", 'npu-play 启动器 - 校准 Auto SR (2/2)', 'OKCancel', 'Information') -ne 'OK') { return }
+    $on = Get-GpuPrefRaw $path
+    $prof = New-AutoSrProfile $off $on
+    if (-not $prof) {
+        Write-Log 'Auto SR 校准失败: 开 / 关前后注册表没有变化。'
+        [void][Windows.Forms.MessageBox]::Show("没有检测到变化: 要么开关没切换, 要么这个 Windows 版本不把它存在 UserGpuPreferences 里。`n测试时仍需要你手动开 / 关 Auto SR。", 'npu-play 启动器', 'OK', 'Warning')
+        return
+    }
+    $script:AutoSrProfile = $prof
+    Save-Settings; Update-AutoSrLabel
+    $desc = (($prof.on.Keys | ForEach-Object { '{0}={1}' -f $_, $(if ($null -eq $prof.on[$_]) { '(删除)' } else { $prof.on[$_] }) }) -join ', ')
+    Write-Log ('Auto SR 校准完成: 目标={0}; 开启时设置 {1}' -f $(if ($prof.target -eq 'app') { '该游戏' } else { '全局' }), $desc)
+    [void][Windows.Forms.MessageBox]::Show(("校准完成。以后一键测试 / 单项采集会自动开关 Auto SR, 结束后恢复原状态。`n`n注意: 部分游戏要重启后才会应用新的开关状态。"), 'npu-play 启动器', 'OK', 'Information')
+}
+function Invoke-PackDiag([string]$outDir) {
+    $extra = 'autoSrProfile: ' + $(if ($script:AutoSrProfile) { ($script:AutoSrProfile | ConvertTo-Json -Depth 5 -Compress) } else { '(none)' })
+    return (New-DiagBundle $script:DataDir $outDir $script:Version $extra)
+}
+
 function Complete-Bench {
     Read-NewLog
     $code = Get-LogResult $script:BenchLog
@@ -417,14 +589,17 @@ function Complete-Bench {
         $m = [regex]::Match((Get-Content -LiteralPath $script:BenchLog -Raw -Encoding UTF8), '\[REPORT\]\s+(.+)')
         if ($m.Success) { $rep = $m.Groups[1].Value.Trim() }
     }
-    $script:BenchProc = $null; $script:BenchKind = ''
+    $script:BenchProc = $null; $script:BenchKind = ''; $script:BenchStart = $null
     $ok = ($code -eq 0 -and $rep -and (Test-Path -LiteralPath $rep))
     $S = $script:Suite
+    if (-not $S -and $kind -eq 'capture') { Restore-BenchEnv }
     if ($S -and $kind -eq 'capture') {
         $mode = $S.Modes[$S.Idx]
         if ($S.Aborted) { Write-Log '== 一键测试已终止 =='; End-BenchSuite; return }
         if ($ok) {
             $S.Reports = @($S.Reports) + (Split-Path -Parent $rep)
+            $S.Done = @($S.Done) + $mode
+            $script:LastSuite = @{ game = $S.Game; done = @($S.Done); reports = @($S.Reports) }; Save-Settings
             Write-Log ('== [{0}] 采集完成 ({1}/{2}) ==' -f $script:BenchModeNames[$mode], ($S.Idx + 1), $S.Modes.Count)
             Advance-BenchSuite; return
         }
@@ -458,6 +633,7 @@ function Stop-SuiteNpu {
 }
 function End-BenchSuite {
     Stop-SuiteNpu
+    Restore-BenchEnv
     $script:Suite = $null
     Refresh-Reports $true
     Update-State
@@ -469,13 +645,46 @@ function Start-BenchSuite {
         [void](Ask-Box "请先启动游戏, 点「刷新」, 然后在「游戏进程」下拉列表里选择它 (需要带窗口标题的那一项, npu-play 要靠标题找到游戏窗口)。" 'OK' 'Information' 'OK'); return
     }
     if (-not (Test-Exe)) { return }
-    $warm = [int]$numBWarm.Value; $sec = [int]$numBSec.Value
-    $mins = [math]::Ceiling(3 * ($warm + $sec + 25) / 60.0)
-    $intro = ("将对 {0} 依次测试 3 种方式, 全部完成后自动生成对比报告:`n`n  1. 原生:    游戏分辨率 = {1}, 关闭 Auto SR`n  2. Auto SR:  游戏分辨率 = {2}, 开启 Windows「自动超分辨率」`n  3. npu-play: 游戏分辨率 = {2}, 关闭 Auto SR, 由启动器自动启动 npu-play 缩放`n`n每种方式预热 {3}s + 采集 {4}s, 全程约 {5} 分钟。每一步开始前会先让你确认 / 调整游戏设置。`n测试期间请保持游戏在同一场景、不要操作其他窗口; 若 npu-play 正在运行, 会被自动停止。`n`n开始吗?" -f $sel.Exe, $txtBOut.Text.Trim(), $txtBRender.Text.Trim(), $warm, $sec, $mins)
-    if ((Ask-Box $intro 'YesNo' 'Question' 'Yes') -ne 'Yes') { return }
+    $pc = Get-BenchPrecheck 'native' $true
+    if ($pc.Errors.Count -gt 0) { [void](Ask-Box ("开始前请先处理:`n`n - " + ($pc.Errors -join "`n - ")) 'OK' 'Warning' 'OK'); return }
+    # 续测: 上次一键测试中途停了, 已经采好的方式不用重测
+    $modes = @('native', 'autosr', 'npuplay'); $done = @(); $reps = @()
+    $ri = Get-ResumeInfo $script:LastSuite $sel.Exe
+    if ($ri) {
+        $names = ($ri.Done | ForEach-Object { $script:BenchModeNames[$_] }) -join '、'
+        $left = ($ri.Left | ForEach-Object { $script:BenchModeNames[$_] }) -join '、'
+        $r0 = Ask-Box ("上次对 {0} 的一键测试没有做完, 已经采好: {1}。`n`n是 = 只测剩下的 ({2}), 然后和已有报告一起对比`n否 = 全部重新测`n取消 = 返回" -f $sel.Exe, $names, $left) 'YesNoCancel' 'Question' 'No'
+        if ($r0 -eq 'Cancel') { return }
+        if ($r0 -eq 'Yes') { $modes = @($ri.Left); $done = @($ri.Done); $reps = @($ri.Dirs) }
+    }
+    if ($pc.CompareOn) {
+        $rc = Ask-Box "npu-play 的「启动即分屏对比」已勾选。它会让 npu-play 额外画对比画面, 带来额外开销, 测出的性能会偏低。`n`n是 = 本次测试临时关闭它 (不改动你的设置)`n否 = 保持开启, 照常测试`n取消 = 返回" 'YesNoCancel' 'Warning' 'Yes'
+        if ($rc -eq 'Cancel') { return }
+        if ($rc -eq 'Yes') { $script:NoCompareForBench = $true }
+    }
+    $warm = [int]$numBWarm.Value; $sec = [int]$numBSec.Value; $cnt = [int]$numBCount.Value
+    $mins = [math]::Ceiling($modes.Count * ($warm + $sec + $cnt + 25) / 60.0)
+    $o = $txtBOut.Text.Trim(); $rr = $txtBRender.Text.Trim()
+    $lines = @()
+    foreach ($m in $modes) {
+        switch ($m) {
+            'native'  { $lines += "  原生:    游戏分辨率 = $o, Auto SR 关闭" }
+            'autosr'  { $lines += "  Auto SR:  游戏分辨率 = $rr, Auto SR 开启" }
+            'npuplay' { $lines += "  npu-play: 游戏分辨率 = $rr, Auto SR 关闭, 由启动器自动启动 npu-play 缩放" }
+        }
+    }
+    $auto = @()
+    if ($chkBDesk.Checked) { $auto += "桌面分辨率: 自动设为 $o (仅本次, 结束后恢复)" } else { $auto += '桌面分辨率: 不自动调整' }
+    $auto += $(if ($script:AutoSrProfile) { 'Auto SR 开关: 每步自动开 / 关 (结束后恢复原状态)' } else { 'Auto SR 开关: 未校准, 需要你手动开 / 关 (可先点「校准 Auto SR」)' })
+    $auto += '游戏自己的分辨率: 需要你在游戏里手动改'
+    $intro = ("将对 {0} 依次测试 {1} 种方式, 全部完成后自动生成对比报告:`n`n{2}`n`n启动器会自动处理:`n  - {3}`n`n每种方式倒计时 {4}s + 预热 {5}s + 采集 {6}s, 全程约 {7} 分钟。每一步开始前会先让你确认 / 调整游戏设置。`n测试期间请保持游戏在同一场景、不要操作其他窗口; 若 npu-play 正在运行, 会被自动停止。" -f $sel.Exe, $modes.Count, ($lines -join "`n"), ($auto -join "`n  - "), $cnt, $warm, $sec, $mins)
+    if ($pc.Warns.Count -gt 0) { $intro += "`n`n注意:`n - " + ($pc.Warns -join "`n - ") }
+    $intro += "`n`n开始吗?"
+    if ((Ask-Box $intro 'YesNo' 'Question' 'Yes') -ne 'Yes') { Restore-BenchEnv; return }
     Save-Settings
-    $script:Suite = @{ Modes = @('native', 'autosr', 'npuplay'); Idx = -1; Reports = @(); Aborted = $false; Phase = 'capture'; StartedNpu = $false }
-    Write-Log ('> 一键测试 3 种方式: {0}' -f $sel.Exe)
+    $script:Suite = @{ Modes = $modes; Idx = -1; Reports = $reps; Done = $done; Game = $sel.Exe; Aborted = $false; Phase = 'capture'; StartedNpu = $false }
+    Write-Log ('> 一键测试 {0} 种方式: {1}' -f $modes.Count, $sel.Exe)
+    if (-not (Enter-BenchDesktop)) { Write-Log '== 一键测试已取消 =='; End-BenchSuite; return }
     Advance-BenchSuite
 }
 function Advance-BenchSuite {
@@ -493,25 +702,31 @@ function Advance-BenchSuite {
 function Start-SuiteStep([string]$mode, [int]$no) {
     $sel = Get-BenchSel
     $o = $txtBOut.Text.Trim(); $rr = $txtBRender.Text.Trim()
-    $warm = [int]$numBWarm.Value; $sec = [int]$numBSec.Value
-    $head = "步骤 $no/3 · $($script:BenchModeNames[$mode])`n`n"
-    $tail = "`n`n点「是」后请立刻切回游戏: 先预热 ${warm}s, 再采集 ${sec}s。`n是 = 开始    否 = 跳过这种方式    取消 = 终止整个测试"
+    $warm = [int]$numBWarm.Value; $sec = [int]$numBSec.Value; $cnt = [int]$numBCount.Value
+    $total = $script:Suite.Modes.Count
+    $head = "步骤 $no/$total · $($script:BenchModeNames[$mode])`n`n"
+    $tail = "`n`n点「是」后有 ${cnt} 秒倒计时, 请在倒计时内切回游戏; 随后先预热 ${warm}s, 再采集 ${sec}s。`n是 = 开始    否 = 跳过这种方式    取消 = 终止整个测试"
+    $hasAuto = [bool]$script:AutoSrProfile
     switch ($mode) {
-        'native'  { $body = "1. 游戏里把分辨率设为 $o (直接以输出分辨率渲染)`n2. 确认 Windows「自动超分辨率」对该游戏是关闭的`n3. 让游戏停在要测试的场景" }
-        'autosr'  { $body = "1. 游戏里把分辨率降为 $rr`n2. 打开 设置 > 系统 > 屏幕 > 图形, 为该游戏开启「自动超分辨率」 (本工具无法替你开关或确认)`n3. 让游戏回到同一个测试场景" }
-        'npuplay' { $body = "1. 游戏分辨率保持 $rr`n2. 把该游戏的「自动超分辨率」关掉, 否则会和 npu-play 叠加`n3. 启动器会自动用 npu-play 缩放窗口「$($sel.Title)」, 采集结束后自动停止它" }
+        'native'  { $body = "1. 游戏里把分辨率设为 $o (直接以输出分辨率渲染)`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动关闭' } else { '确认 Windows「自动超分辨率」对该游戏是关闭的' }) + "`n3. 让游戏停在要测试的场景" }
+        'autosr'  { $body = "1. 游戏里把分辨率降为 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动开启 (部分游戏需重启后才应用)' } else { '打开 设置 > 系统 > 屏幕 > 图形, 为该游戏开启「自动超分辨率」 (未校准, 启动器无法替你开关或确认)' }) + "`n3. 让游戏回到同一个测试场景" }
+        'npuplay' { $body = "1. 游戏分辨率保持 $rr`n2. " + $(if ($hasAuto) { 'Auto SR: 点「是」后由启动器自动关闭, 避免和 npu-play 叠加' } else { '把该游戏的「自动超分辨率」关掉, 否则会和 npu-play 叠加' }) + "`n3. 启动器会自动用 npu-play 缩放窗口「$($sel.Title)」, 采集结束后自动停止它" }
     }
     $r = Ask-Box ($head + $body + $tail) 'YesNoCancel' 'Information' 'Yes'
     if ($r -eq 'Cancel') { return 'abort' }
     if ($r -ne 'Yes') { Write-Log ('已跳过: ' + $script:BenchModeNames[$mode]); return 'skipped' }
+    $script:CurAutoSr = Prepare-AutoSr $mode
+    $script:BenchCancelled = $false
     $started = Begin-BenchCapture $mode $true
     if ($started -eq $true) { return 'started' }
+    if ($script:BenchCancelled -or $script:Suite.Aborted) { return 'abort' }
     $r2 = Ask-Box ("「{0}」没能开始采集, 原因见窗口下方日志。`n`n是 = 跳过这种方式, 继续    否 / 取消 = 终止整个测试" -f $script:BenchModeNames[$mode]) 'YesNo' 'Warning' 'Yes'
     if ($r2 -eq 'Yes') { return 'skipped' }
     return 'abort'
 }
 function Finish-BenchSuite {
     $S = $script:Suite
+    $script:LastSuite = $null; Save-Settings
     Stop-SuiteNpu
     $n = @($S.Reports).Count
     if ($n -ge 2) {
@@ -530,33 +745,53 @@ function Finish-BenchSuite {
 # 开始一次采集; $suite=$true 时不再逐项确认 (由一键测试的步骤对话框代替). 返回 $true 表示采集进程已启动
 function Begin-BenchCapture([string]$mode, [bool]$suite) {
     if ($script:BenchProc) { return $false }
+    $script:BenchCancelled = $false
     $sel = Get-BenchSel
     if (-not $sel.Exe) {
         [void][Windows.Forms.MessageBox]::Show("请先启动游戏, 点「刷新」, 然后在「游戏进程」里选择它 (也可直接输入 xxx.exe)。", 'npu-play 启动器', 'OK', 'Information'); return $false
     }
+    if (-not $suite) {
+        $pc = Get-BenchPrecheck $mode $false
+        if ($pc.Errors.Count -gt 0) { [void][Windows.Forms.MessageBox]::Show(("请先处理:`n`n - " + ($pc.Errors -join "`n - ")), 'npu-play 启动器', 'OK', 'Warning'); return $false }
+        if ($pc.Warns.Count -gt 0) {
+            if ([Windows.Forms.MessageBox]::Show(("注意:`n`n - " + ($pc.Warns -join "`n - ") + "`n`n仍要继续采集吗?"), 'npu-play 启动器', 'YesNo', 'Warning') -ne 'Yes') { return $false }
+        }
+        if ($pc.CompareOn) {
+            $rc = [Windows.Forms.MessageBox]::Show("npu-play 的「启动即分屏对比」已勾选, 会带来额外开销、让性能偏低。`n`n是 = 本次采集临时关闭它 (不改动你的设置)`n否 = 保持开启`n取消 = 返回", 'npu-play 启动器', 'YesNoCancel', 'Warning')
+            if ($rc -eq 'Cancel') { return $false }
+            if ($rc -eq 'Yes') { $script:NoCompareForBench = $true }
+        }
+    }
     $running = @(Get-Running)
     if ($mode -ne 'npuplay' -and $running.Count -gt 0) {
         if (-not $suite) {
-            if ([Windows.Forms.MessageBox]::Show("npu-play 正在运行, 会污染「原生 / Auto SR」的结果。`n是否先停止 npu-play 再采集?", 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return $false }
+            if ([Windows.Forms.MessageBox]::Show("npu-play 正在运行, 会污染「原生 / Auto SR」的结果。`n是否先停止 npu-play 再采集?", 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return (Fail-Capture $suite) }
         } else { Write-Log '停止正在运行的 npu-play, 避免污染结果 ...' }
         foreach ($p in $running) { try { Stop-Process -Id $p.Id -Force } catch { } }
         Start-Sleep -Milliseconds 800
     }
-    if ($mode -eq 'autosr' -and -not $suite) {
-        if ([Windows.Forms.MessageBox]::Show("Auto SR 的开关在 Windows 里, 本工具无法替你打开或确认。`n请确认:`n  1. 设置 > 系统 > 屏幕 > 图形 里已为该游戏开启「自动超分辨率」 (可点「Auto SR 设置」)`n  2. 游戏分辨率已设为较低的渲染分辨率`n`n确认无误, 开始采集吗?", 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return $false }
+    if (-not $suite) {
+        if (-not (Enter-BenchDesktop)) { return (Fail-Capture $suite) }
+        $script:CurAutoSr = Prepare-AutoSr $mode
+        if ($mode -eq 'autosr' -and $script:CurAutoSr -ne 'on') {
+            if ([Windows.Forms.MessageBox]::Show("Auto SR 的开关在 Windows 里, 启动器还没校准 (或自动设置没成功), 无法替你打开或确认。`n请确认:`n  1. 设置 > 系统 > 屏幕 > 图形 里已为该游戏开启「自动超分辨率」 (可点「Auto SR 设置」)`n  2. 游戏分辨率已设为较低的渲染分辨率`n`n确认无误, 开始采集吗?", 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return (Fail-Capture $suite) }
+        }
+    }
+    if (-not (Wait-Countdown ([int]$numBCount.Value) '采集')) {
+        $script:BenchCancelled = $true; Write-Log '已取消采集。'; return (Fail-Capture $suite)
     }
     if ($mode -eq 'npuplay' -and $running.Count -eq 0) {
-        if (-not (Test-Exe)) { return $false }
-        if (-not $sel.Title) { [void][Windows.Forms.MessageBox]::Show("npu-play 没有运行, 且没有窗口标题可用于启动缩放。`n请先在「游戏进程」里从列表中选择该游戏 (带窗口标题), 或手动用「缩放上方选中窗口」启动 npu-play。", 'npu-play 启动器', 'OK', 'Information'); return $false }
+        if (-not (Test-Exe)) { return (Fail-Capture $suite) }
+        if (-not $sel.Title) { [void][Windows.Forms.MessageBox]::Show("npu-play 没有运行, 且没有窗口标题可用于启动缩放。`n请先在「游戏进程」里从列表中选择该游戏 (带窗口标题), 或手动用「缩放上方选中窗口」启动 npu-play。", 'npu-play 启动器', 'OK', 'Information'); return (Fail-Capture $suite) }
         if (-not $suite) {
-            if ([Windows.Forms.MessageBox]::Show(("npu-play 没有运行。现在自动缩放窗口 `"{0}`" 并开始采集吗?" -f $sel.Title), 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return $false }
+            if ([Windows.Forms.MessageBox]::Show(("npu-play 没有运行。现在自动缩放窗口 `"{0}`" 并开始采集吗?" -f $sel.Title), 'npu-play 启动器', 'YesNo', 'Question') -ne 'Yes') { return (Fail-Capture $suite) }
         }
         Save-Settings
-        if (-not (Start-Job-Exe (@('scale', '--window', $sel.Title) + (Get-CommonArgs)))) { return $false }
+        if (-not (Start-Job-Exe (@('scale', '--window', $sel.Title) + (Get-CommonArgs)))) { return (Fail-Capture $suite) }
         if ($suite) { $script:Suite.StartedNpu = $true }
         $until = (Get-Date).AddSeconds(20)
         while ((Get-Date) -lt $until -and (Get-Running).Count -eq 0) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }
-        if ((Get-Running).Count -eq 0) { Read-NewLog; Write-Log 'npu-play 没有成功启动, 取消采集。'; return $false }
+        if ((Get-Running).Count -eq 0) { Read-NewLog; Write-Log 'npu-play 没有成功启动, 取消采集。'; return (Fail-Capture $suite) }
         Write-Log '等待 npu-play 开始输出画面 (3 秒) ...'
         $until = (Get-Date).AddSeconds(3); while ((Get-Date) -lt $until) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
     }
@@ -566,10 +801,13 @@ function Begin-BenchCapture([string]$mode, [bool]$suite) {
     $renderRes = if ($mode -eq 'native') { $txtBOut.Text.Trim() } else { $txtBRender.Text.Trim() }
     $a = @('-Action','Capture','-Mode',$mode,'-Game',('"{0}"' -f (& $clean $sel.Exe)),'-GameTitle',('"{0}"' -f (& $clean $sel.Title)),
            '-Seconds',[string][int]$numBSec.Value,'-Warmup',[string][int]$numBWarm.Value,
-           '-RenderRes',('"{0}"' -f (& $clean $renderRes)),'-OutputRes',('"{0}"' -f (& $clean $txtBOut.Text.Trim())))
+           '-RenderRes',('"{0}"' -f (& $clean $renderRes)),'-OutputRes',('"{0}"' -f (& $clean $txtBOut.Text.Trim())),
+           '-AutoSrState',$script:CurAutoSr)
     if ($mode -eq 'npuplay') { $a += @('-NpuPlayArgs', ('"{0}"' -f (& $clean ((Get-CommonArgs) -join ' ')))) }
     Write-Log ('> 采集 [{0}] {1}  预热 {2}s + 采集 {3}s' -f $script:BenchModeNames[$mode], $sel.Exe, [int]$numBWarm.Value, [int]$numBSec.Value)
-    return [bool](Start-BenchProc 'capture' $a)
+    $started = [bool](Start-BenchProc 'capture' $a)
+    if (-not $started) { return (Fail-Capture $suite) }
+    return $true
 }
 function Get-ReportList {
     $out = @()
@@ -594,7 +832,7 @@ $script:ModeOrder = @{ native = 0; autosr = 1; npuplay = 2 }
 function Fit-CmpCard {
     if ($pageCmp -and $cardCmp) { $cardCmp.Height = [math]::Max((S 300), $pageCmp.ClientSize.Height - (S 24)) }
 }
-function Get-CmpChecked { @($lvRep.CheckedItems | ForEach-Object { $_.Tag }) }
+function Get-CmpChecked { @($script:CmpAll | Where-Object { $script:CmpSel[$_.Dir] }) }
 # 勾选的报告; 一份都没勾时退而取点选的行
 function Get-CmpTargets {
     $t = @(Get-CmpChecked)
@@ -625,16 +863,24 @@ function Update-CmpSummary {
     $lblCSum.Text = $txt; $lblCSum.ForeColor = $col
     Update-State
 }
-# $preselect=$true: 默认勾选最近一个游戏、每种方式最新的一份; 否则保留原有勾选
+# $preselect=$true: 默认勾选最近一个游戏、每种方式最新的一份; 否则保留原有勾选. 筛选只影响显示, 不影响勾选
 function Refresh-Reports([bool]$preselect = $false) {
-    $keep = @{}
-    if (-not $preselect) { foreach ($it in $lvRep.Items) { if ($it.Checked) { $keep[$it.Tag.Dir] = $true } } }
     $list = @(Get-ReportList)
+    $script:CmpAll = $list
+    if ($preselect) {
+        $script:CmpSel = @{}
+        $newest = if ($list.Count) { $list[0].Game } else { '' }; $seen = @{}
+        foreach ($r in $list) { if ($r.Game -eq $newest -and -not $seen.ContainsKey($r.Mode)) { $seen[$r.Mode] = $true; $script:CmpSel[$r.Dir] = $true } }
+    } else {
+        $keep = @{}; foreach ($r in $list) { if ($script:CmpSel[$r.Dir]) { $keep[$r.Dir] = $true } }; $script:CmpSel = $keep
+    }
+    $flt = ([string]$script:CmpFilter).Trim()
+    $view = $list
+    if ($flt) { $view = @($list | Where-Object { ('{0} {1} {2} {3} {4}' -f $_.Created, $_.ModeLabel, $_.Label, $_.Game, $_.RenderRes).IndexOf($flt, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
     $script:CmpLoading = $true
     try {
         $lvRep.BeginUpdate(); $lvRep.Items.Clear()
-        $newest = if ($list.Count) { $list[0].Game } else { '' }; $seen = @{}
-        foreach ($r in $list) {
+        foreach ($r in $view) {
             $tm = $r.Created.Replace('T', ' '); if ($tm.Length -gt 16) { $tm = $tm.Substring(0, 16) }
             $it = New-Object Windows.Forms.ListViewItem($tm)
             [void]$it.SubItems.Add($r.ModeLabel)
@@ -643,13 +889,30 @@ function Refresh-Reports([bool]$preselect = $false) {
             [void]$it.SubItems.Add(('{0:N1}' -f $r.Fps))
             [void]$it.SubItems.Add(('{0:N1}' -f $r.Low1))
             $it.Tag = $r
-            if ($preselect) { $pre = ($r.Game -eq $newest -and -not $seen.ContainsKey($r.Mode)); if ($pre) { $seen[$r.Mode] = $true }; $it.Checked = $pre }
-            else { $it.Checked = $keep.ContainsKey($r.Dir) }
+            $it.Checked = [bool]$script:CmpSel[$r.Dir]
             [void]$lvRep.Items.Add($it)
         }
     } finally { $lvRep.EndUpdate(); $script:CmpLoading = $false }
-    $lblCEmpty.Visible = ($list.Count -eq 0)
+    $lblCEmpty.Text = $(if ($list.Count -eq 0) { '还没有报告。到「性能测试」页采集一次 (一键测试或单项), 报告会出现在这里。' } else { '没有符合筛选条件的报告。' })
+    $lblCEmpty.Visible = ($view.Count -eq 0)
     Update-CmpSummary
+}
+# 删除报告目录 (只删报告目录下、含 report.json 的子目录); 返回删除的份数
+function Remove-ReportDirs($dirs, [string]$root = $script:ReportsDir) {
+    $rootFull = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+    $n = 0
+    foreach ($d in @($dirs)) {
+        $full = [IO.Path]::GetFullPath([string]$d)
+        if ($full.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath (Join-Path $full 'report.json'))) {
+            try { Remove-Item -LiteralPath $full -Recurse -Force; $n++; Write-Log ('已删除报告: ' + (Split-Path -Leaf $full)) } catch { Write-Log ('删除失败: ' + $_.Exception.Message) }
+        }
+    }
+    return $n
+}
+function Get-LastCompareFile {
+    $d = Join-Path $script:ReportsDir 'compare'
+    if (-not (Test-Path -LiteralPath $d)) { return $null }
+    return (Get-ChildItem -LiteralPath $d -Filter *.html -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
 }
 function Open-ReportHtml($r) {
     $f = Join-Path $r.Dir 'report.html'
@@ -665,7 +928,7 @@ function Get-CommonArgs {
     if ($chkTemporal.Checked) { $a.Add('--temporal') } else { $a.Add('--no-temporal') }
     if ($chkExclude.Checked)  { $a.Add('--exclude-capture') }
     if ($chkNoHud.Checked)    { $a.Add('--no-hud') }
-    if ($chkCompare.Checked)  { $a.Add('--compare') }
+    if ($chkCompare.Checked -and -not $script:NoCompareForBench) { $a.Add('--compare') }
     return ,$a.ToArray()
 }
 
@@ -694,9 +957,11 @@ function Update-State {
     $btnStop.Enabled   = $isRun
     $benchBusy = ($null -ne $script:BenchProc)
     $suiteOn = ($null -ne $script:Suite)
-    $btnBStart.Enabled = -not $benchBusy -and -not $busy -and -not $suiteOn
-    $btnBAll.Enabled   = -not $benchBusy -and -not $busy -and -not $suiteOn
-    $btnBStop.Enabled  = $benchBusy
+    $counting = [bool]$script:Counting
+    $btnBStart.Enabled = -not $benchBusy -and -not $busy -and -not $suiteOn -and -not $counting
+    $btnBAll.Enabled   = -not $benchBusy -and -not $busy -and -not $suiteOn -and -not $counting
+    $btnBStop.Enabled  = $benchBusy -or $counting
+    $btnBCal.Enabled   = -not $benchBusy -and -not $suiteOn -and -not $counting
     $btnCGo.Enabled    = ($script:CmpChecked -ge 2) -and -not $benchBusy -and -not $suiteOn
     $btnChkUp.Enabled  = -not $upBusy
     if ($upBusy) { $btnUpL.Enabled = $false; $btnUpN.Enabled = $false }
@@ -705,7 +970,8 @@ function Update-State {
         $btnUpN.Enabled = [bool]($script:UpInfo.npuplay.available -or (-not $script:UpInfo.npuplay.installed -and $script:UpInfo.npuplay.latest))
     }
     if ($busy)      { $lblState.Text = '正在安装/修复环境, 请稍候...'; $lblState.ForeColor = $T.run }
-    elseif ($benchBusy) { $lblState.Text = $(if ($script:BenchKind -eq 'compare') { '正在生成对比报告...' } elseif ($script:Suite) { '一键测试 {0}/3: {1}, 请保持游戏在前台...' -f ($script:Suite.Idx + 1), $script:BenchModeNames[$script:Suite.Modes[$script:Suite.Idx]] } else { '正在采集性能数据, 请保持游戏在前台...' }); $lblState.ForeColor = $T.run }
+    elseif ($counting) { $lblState.Text = '倒计时中, 请切回游戏 ...'; $lblState.ForeColor = $T.run }
+    elseif ($benchBusy) { $lblState.Text = $(if ($script:BenchKind -eq 'compare') { '正在生成对比报告...' } elseif ($script:Suite) { '一键测试 {0}/{1}: {2}, 请保持游戏在前台...' -f ($script:Suite.Idx + 1), $script:Suite.Modes.Count, $script:BenchModeNames[$script:Suite.Modes[$script:Suite.Idx]] } else { '正在采集性能数据, 请保持游戏在前台...' }); $lblState.ForeColor = $T.run }
     elseif ($upBusy -and $script:UpKind -ne 'check') { $lblState.Text = '正在下载更新, 请稍候...'; $lblState.ForeColor = $T.run }
     elseif ($isRun) { $lblState.Text = ('● 运行中 (PID {0})  Ctrl+Alt+S 缩放 / Ctrl+Alt+Esc 退出' -f $run[0].Id); $lblState.ForeColor = $T.pass }
     else            { $lblState.Text = '○ 未运行'; $lblState.ForeColor = $T.muted }
@@ -722,8 +988,9 @@ function Save-Settings {
             res = $txtRes.Text; verbose = $chkVerbose.Checked; autoenv = $chkAutoEnv.Checked
             autoupdate = $chkAutoUpd.Checked
             tab = $script:CurTab; bmode = $cmbBMode.SelectedIndex; bgame = $cmbBGame.Text; brender = $txtBRender.Text; bout = $txtBOut.Text
-            bsec = [int]$numBSec.Value; bwarm = [int]$numBWarm.Value
-        } | ConvertTo-Json | Set-Content -LiteralPath $script:Settings -Encoding UTF8
+            bsec = [int]$numBSec.Value; bwarm = [int]$numBWarm.Value; bdesk = $chkBDesk.Checked; bcount = [int]$numBCount.Value
+            autosr = $script:AutoSrProfile; lastSuite = $script:LastSuite
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:Settings -Encoding UTF8
     } catch { }
 }
 
@@ -918,50 +1185,69 @@ $btnEnvChk  = New-Btn '仅检查环境' 640 68 118 28
 $cardTool.Controls.AddRange(@($btnDoctor, $btnPrep, $txtRes, $chkVerbose, $btnList, $btnCfg, $btnLog, $btnDir, $btnSetup, $btnEnvChk))
 
 # 页2 卡片: 测试目标
-$cardBench = New-Card '测试目标' 12 108
+$cardBench = New-Card '测试目标' 12 140
 $cardBench.Controls.Add((New-Label '游戏进程' 14 34 64 24))
 $cmbBGame = Style-Input (New-Ctl Windows.Forms.ComboBox $null 80 35 574 24); $cmbBGame.DropDownStyle = 'DropDown'; $cmbBGame.Anchor = 'Top,Left,Right'
 $btnBRefresh = New-Btn '刷新' 662 31 112 28; $btnBRefresh.Anchor = 'Top,Right'
 $cardBench.Controls.AddRange(@($cmbBGame, $btnBRefresh))
 $cardBench.Controls.Add((New-Label '渲染分辨率' 14 68 76 24))
-$txtBRender = Style-Input (New-Ctl Windows.Forms.TextBox '1280x720' 92 69 92 24)
-$cardBench.Controls.Add((New-Label '输出分辨率' 198 68 76 24))
-$txtBOut = Style-Input (New-Ctl Windows.Forms.TextBox '1920x1080' 276 69 92 24)
-$cardBench.Controls.Add((New-Label '采集(秒)' 384 68 60 24))
-$numBSec = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 446 69 64 24); $numBSec.Minimum = 10; $numBSec.Maximum = 600; $numBSec.Value = 60
-$cardBench.Controls.Add((New-Label '预热(秒)' 526 68 60 24))
-$numBWarm = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 588 69 64 24); $numBWarm.Minimum = 0; $numBWarm.Maximum = 120; $numBWarm.Value = 10
+$txtBRender = Style-Input (New-Ctl Windows.Forms.ComboBox $null 92 69 104 24); $txtBRender.DropDownStyle = 'DropDown'; $txtBRender.Text = '1280x720'
+$cardBench.Controls.Add((New-Label '输出分辨率' 206 68 76 24))
+$txtBOut = Style-Input (New-Ctl Windows.Forms.ComboBox $null 284 69 104 24); $txtBOut.DropDownStyle = 'DropDown'; $txtBOut.Text = '1920x1080'
+$cardBench.Controls.Add((New-Label '采集(秒)' 400 68 60 24))
+$numBSec = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 462 69 60 24); $numBSec.Minimum = 10; $numBSec.Maximum = 600; $numBSec.Value = 60
+$cardBench.Controls.Add((New-Label '预热(秒)' 532 68 60 24))
+$numBWarm = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 594 69 60 24); $numBWarm.Minimum = 0; $numBWarm.Maximum = 120; $numBWarm.Value = 10
 $cardBench.Controls.AddRange(@($txtBRender, $txtBOut, $numBSec, $numBWarm))
+$chkBDesk = Style-Check (New-Ctl Windows.Forms.CheckBox '采集前自动把桌面分辨率设为输出分辨率 (结束后恢复)' 14 102 440 24); $chkBDesk.Checked = $true
+$cardBench.Controls.Add((New-Label '切回游戏倒计时(秒)' 464 102 134 24))
+$numBCount = Style-Input (New-Ctl Windows.Forms.NumericUpDown $null 602 103 60 24); $numBCount.Minimum = 0; $numBCount.Maximum = 30; $numBCount.Value = 5
+$cardBench.Controls.AddRange(@($chkBDesk, $numBCount))
 
 # 页2 卡片: 开始测试
-$cardBRun = New-Card '开始测试' 128 192
+$cardBRun = New-Card '开始测试' 160 236
 $btnBAll  = New-Btn '一键测试 3 种方式并对比' 14 34 240 36 'primary'
 $btnBStop = New-Btn '停止' 262 34 100 36 'danger'
-$cardBRun.Controls.AddRange(@($btnBAll, $btnBStop))
-$cardBRun.Controls.Add((New-Label '依次 原生 → Auto SR → npu-play, 每步开始前提示你调整游戏设置, 全部采完自动生成对比报告。' 14 74 760 22 $T.muted))
-$cardBRun.Controls.Add((New-Label '单项' 14 112 40 24))
-$cmbBMode = Style-Input (New-Ctl Windows.Forms.ComboBox $null 56 113 180 24); $cmbBMode.DropDownStyle = 'DropDownList'
+$lblBAuto = New-Label '' 374 34 400 36 $T.muted; $lblBAuto.Anchor = 'Top,Left,Right'
+$cardBRun.Controls.AddRange(@($btnBAll, $btnBStop, $lblBAuto))
+$cardBRun.Controls.Add((New-Label '依次 原生 → Auto SR → npu-play, 每步开始前提示你调整游戏设置, 全部采完自动生成对比报告。' 14 76 760 22 $T.muted))
+$pnlBTrack = New-Object Windows.Forms.Panel
+$pnlBTrack.Location = New-Object Drawing.Point((S 14), (S 104)); $pnlBTrack.Size = New-Object Drawing.Size((S 760), (S 8)); $pnlBTrack.Anchor = 'Top,Left,Right'; $pnlBTrack.BackColor = $T.input
+$pnlBFill = New-Object Windows.Forms.Panel
+$pnlBFill.Location = New-Object Drawing.Point(0, 0); $pnlBFill.Size = New-Object Drawing.Size(0, (S 8)); $pnlBFill.BackColor = $T.accent
+$pnlBTrack.Controls.Add($pnlBFill)
+$lblBProg = New-Label '空闲' 14 116 760 22 $T.muted; $lblBProg.Anchor = 'Top,Left,Right'
+$cardBRun.Controls.AddRange(@($pnlBTrack, $lblBProg))
+$cardBRun.Controls.Add((New-Label '单项' 14 148 40 24))
+$cmbBMode = Style-Input (New-Ctl Windows.Forms.ComboBox $null 56 149 180 24); $cmbBMode.DropDownStyle = 'DropDownList'
 [void]$cmbBMode.Items.AddRange(@('原生 (Native)', 'Auto SR (系统自带)', 'npu-play (NPU 超分)')); $cmbBMode.SelectedIndex = 0
 $cardBRun.Controls.Add($cmbBMode)
-$btnBStart = New-Btn '仅采集所选方式' 246 110 140 30
-$btnBSr    = New-Btn 'Auto SR 设置' 394 110 120 30
-$cardBRun.Controls.AddRange(@($btnBStart, $btnBSr))
-$lblBTip = New-Label '单项采集结束后会自动打开该次报告; 要把几次结果放在一起比, 到「报告对比」页勾选。Auto SR 的开关在 Windows 里, 工具无法替你打开, 采集前请先设好。' 14 148 760 40 $T.muted
+$btnBStart = New-Btn '仅采集所选方式' 246 146 140 30
+$btnBSr    = New-Btn 'Auto SR 设置' 394 146 112 30
+$btnBCal   = New-Btn '校准 Auto SR' 514 146 136 30
+$btnBPack  = New-Btn '打包日志' 658 146 100 30
+$cardBRun.Controls.AddRange(@($btnBStart, $btnBSr, $btnBCal, $btnBPack))
+$lblBTip = New-Label '单项采集结束后会自动打开该次报告; 要把几次结果放在一起比, 到「报告对比」页勾选。游戏自己的分辨率需要你在游戏里手动改; Auto SR 开关校准一次后可自动切换。出问题时点「打包日志」, 把桌面上生成的 zip 发给开发者。' 14 184 760 46 $T.muted
 $lblBTip.Anchor = 'Top,Left,Right'; $lblBTip.TextAlign = 'TopLeft'
 $cardBRun.Controls.Add($lblBTip)
 
 # 页3 卡片: 报告对比
 $cardCmp = New-Card '报告对比' 12 400
-$btnCGo      = New-Btn '对比所选' 14 31 130 30 'primary'
-$btnCRefresh = New-Btn '刷新' 152 31 80 30
-$btnCOpen    = New-Btn '打开所选报告' 240 31 120 30
-$btnCDel     = New-Btn '删除所选' 368 31 90 30
-$btnCLast    = New-Btn '最近一次对比' 466 31 120 30
-$btnCDir     = New-Btn '报告目录' 594 31 100 30
-$cardCmp.Controls.AddRange(@($btnCGo, $btnCRefresh, $btnCOpen, $btnCDel, $btnCLast, $btnCDir))
+$btnCGo      = New-Btn '对比所选' 14 31 110 30 'primary'
+$btnCRefresh = New-Btn '刷新' 130 31 60 30
+$btnCOpen    = New-Btn '打开所选报告' 196 31 112 30
+$btnCDel     = New-Btn '删除所选' 314 31 84 30
+$btnCLast    = New-Btn '最近一次对比' 404 31 110 30
+$btnCExport  = New-Btn '导出对比...' 520 31 100 30
+$btnCDir     = New-Btn '报告目录' 626 31 90 30
+$cardCmp.Controls.AddRange(@($btnCGo, $btnCRefresh, $btnCOpen, $btnCDel, $btnCLast, $btnCExport, $btnCDir))
+$cardCmp.Controls.Add((New-Label '筛选' 14 66 40 24))
+$txtCFilter = Style-Input (New-Ctl Windows.Forms.TextBox '' 56 67 300 24)
+$cardCmp.Controls.Add($txtCFilter)
+$cardCmp.Controls.Add((New-Label '按游戏 / 方式 / 时间过滤, 不影响已经勾选的报告' 366 66 400 24 $T.muted))
 # 列头自绘 (系统列头在深色主题下发白), 列宽与下面的列表一致
 $pnlCHead = New-Object Windows.Forms.Panel
-$pnlCHead.Location = New-Object Drawing.Point((S 14), (S 70)); $pnlCHead.Size = New-Object Drawing.Size((S 760), (S 24)); $pnlCHead.Anchor = 'Top,Left,Right'; $pnlCHead.BackColor = $T.panel
+$pnlCHead.Location = New-Object Drawing.Point((S 14), (S 96)); $pnlCHead.Size = New-Object Drawing.Size((S 760), (S 24)); $pnlCHead.Anchor = 'Top,Left,Right'; $pnlCHead.BackColor = $T.panel
 $pnlCHead.Add_Paint({ param($s, $e)
     $x = 0
     for ($k = 0; $k -lt $script:CmpCols.Count; $k++) {
@@ -974,12 +1260,12 @@ $pnlCHead.Add_Paint({ param($s, $e)
     }
     $e.Graphics.DrawLine($script:PenLine, 0, $s.Height - 1, $s.Width, $s.Height - 1) })
 $lvRep = New-Object Windows.Forms.ListView
-$lvRep.Location = New-Object Drawing.Point((S 14), (S 94)); $lvRep.Size = New-Object Drawing.Size((S 760), (S 244))
+$lvRep.Location = New-Object Drawing.Point((S 14), (S 120)); $lvRep.Size = New-Object Drawing.Size((S 760), (S 218))
 $lvRep.Anchor = 'Top,Bottom,Left,Right'
 $lvRep.View = 'Details'; $lvRep.CheckBoxes = $true; $lvRep.FullRowSelect = $true; $lvRep.HideSelection = $false; $lvRep.HeaderStyle = 'None'
 $lvRep.BackColor = $T.input; $lvRep.ForeColor = $T.text; $lvRep.BorderStyle = 'FixedSingle'; $lvRep.Font = $fontUi
 foreach ($cdef in $script:CmpCols) { [void]$lvRep.Columns.Add('', (S $cdef[1])) }
-$lblCEmpty = New-Label '还没有报告。到「性能测试」页采集一次 (一键测试或单项), 报告会出现在这里。' 24 130 740 40 $T.muted
+$lblCEmpty = New-Label '还没有报告。到「性能测试」页采集一次 (一键测试或单项), 报告会出现在这里。' 24 150 740 40 $T.muted
 $lblCEmpty.TextAlign = 'TopCenter'; $lblCEmpty.Anchor = 'Top,Left,Right'; $lblCEmpty.BackColor = $T.input
 $lblCSum = New-Label '' 14 344 760 46 $T.muted
 $lblCSum.Anchor = 'Bottom,Left,Right'; $lblCSum.TextAlign = 'TopLeft'
@@ -1064,12 +1350,21 @@ if (Test-Path -LiteralPath $script:Settings) {
         if ($null -ne $s.bmode -and [int]$s.bmode -ge 0 -and [int]$s.bmode -lt 3) { $cmbBMode.SelectedIndex = [int]$s.bmode }
         if ($s.bgame) { $cmbBGame.Text = [string]$s.bgame }
         if ($s.brender) { $txtBRender.Text = [string]$s.brender }
-        if ($s.bout) { $txtBOut.Text = [string]$s.bout }
+        if ($s.bout) { $txtBOut.Text = [string]$s.bout; $script:HadSavedOut = $true }
+        if ($null -ne $s.bdesk) { $chkBDesk.Checked = [bool]$s.bdesk }
+        if ($null -ne $s.bcount) { $numBCount.Value = [decimal][math]::Min(30, [math]::Max(0, [int]$s.bcount)) }
+        if ($s.autosr) { $script:AutoSrProfile = ConvertTo-AutoSrProfile $s.autosr }
+        if ($s.lastSuite -and $s.lastSuite.game) { $script:LastSuite = @{ game = [string]$s.lastSuite.game; done = @($s.lastSuite.done); reports = @($s.lastSuite.reports) } }
         if ($s.bsec) { $numBSec.Value = [decimal][math]::Min(600, [math]::Max(10, [int]$s.bsec)) }
         if ($null -ne $s.bwarm) { $numBWarm.Value = [decimal][math]::Min(120, [math]::Max(0, [int]$s.bwarm)) }
         if ($null -ne $s.tab -and [int]$s.tab -ge 0 -and [int]$s.tab -lt $script:TabPages.Count) { Select-Tab ([int]$s.tab) }
         $exeFromSettings = [string]$s.exe
     } catch { }
+}
+# 第一次运行: 输出分辨率默认取当前桌面分辨率, 渲染分辨率默认取它的 2/3
+if (-not $script:HadSavedOut) {
+    $dm0 = Get-DesktopMode
+    if ($dm0) { $txtBOut.Text = $dm0.Text; $ro = @(Get-RenderResOptions $dm0.Text); if ($ro.Count -ge 2) { $txtBRender.Text = $ro[1] } }
 }
 if ($exeFromSettings -and (Test-Path -LiteralPath $exeFromSettings -PathType Leaf)) { $txtExe.Text = $exeFromSettings }
 else { $txtExe.Text = Find-Exe }
@@ -1150,9 +1445,33 @@ $btnDir.Add_Click({
     else { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $script:Root) }
 })
 # --- 性能测试与对比
+$script:ResLoading = $false
+function Refresh-ResOptions {
+    if ($script:ResLoading) { return }
+    $script:ResLoading = $true
+    try {
+        $o = $txtBOut.Text; $r = $txtBRender.Text
+        $txtBOut.Items.Clear(); foreach ($x in (Get-OutputResOptions)) { [void]$txtBOut.Items.Add($x) }; $txtBOut.Text = $o
+        $txtBRender.Items.Clear(); foreach ($x in (Get-RenderResOptions $o)) { [void]$txtBRender.Items.Add($x) }; $txtBRender.Text = $r
+    } finally { $script:ResLoading = $false }
+}
+$txtBOut.Add_TextChanged({
+    if ($script:ResLoading) { return }
+    $script:ResLoading = $true
+    try { $r = $txtBRender.Text; $txtBRender.Items.Clear(); foreach ($x in (Get-RenderResOptions $txtBOut.Text)) { [void]$txtBRender.Items.Add($x) }; $txtBRender.Text = $r } finally { $script:ResLoading = $false }
+})
 $btnBRefresh.Add_Click({ Refresh-BenchGames })
+$btnBCal.Add_Click({ Invoke-AutoSrCalibration })
+$btnBPack.Add_Click({
+    try {
+        $zip = Invoke-PackDiag ([Environment]::GetFolderPath('Desktop'))
+        Write-Log ('已打包日志和最近的报告 (不含原始 CSV): ' + $zip)
+        Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $zip)
+    } catch { Write-Log ('打包失败: ' + $_.Exception.Message) }
+})
 $btnBSr.Add_Click({ try { Start-Process 'ms-settings:display-advancedgraphics' } catch { Write-Log '无法打开设置: 请手动打开 设置 > 系统 > 屏幕 > 图形。' } })
 $btnBStop.Add_Click({
+    if ($script:Counting) { $script:CountCancel = $true }
     if ($script:Suite) { $script:Suite.Aborted = $true }
     if ($script:BenchProc) {
         try { Stop-Process -Id $script:BenchProc.Id -Force } catch { }
@@ -1160,13 +1479,13 @@ $btnBStop.Add_Click({
         Write-Log '已请求停止采集。'
     }
 })
-$lvRep.Add_ItemChecked({ if (-not $script:CmpLoading) { Update-CmpSummary } })
+$lvRep.Add_ItemChecked({ param($s, $e) if (-not $script:CmpLoading) { $script:CmpSel[$e.Item.Tag.Dir] = $e.Item.Checked; Update-CmpSummary } })
+$txtCFilter.Add_TextChanged({ $script:CmpFilter = $txtCFilter.Text; Refresh-Reports $false })
 $lvRep.Add_DoubleClick({ if ($lvRep.SelectedItems.Count -gt 0) { Open-ReportHtml $lvRep.SelectedItems[0].Tag } })
 $btnCRefresh.Add_Click({ Refresh-Reports $false })
 $btnCDir.Add_Click({ New-Item -ItemType Directory -Force -Path $script:ReportsDir | Out-Null; Start-Process explorer.exe -ArgumentList ('"{0}"' -f $script:ReportsDir) })
 $btnCLast.Add_Click({
-    $d = Join-Path $script:ReportsDir 'compare'
-    $f = if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Filter *.html -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+    $f = Get-LastCompareFile
     if ($f) { try { Start-Process -FilePath $f.FullName } catch { Write-Log ('无法打开: ' + $_.Exception.Message) } }
     else { [void][Windows.Forms.MessageBox]::Show('还没有生成过对比报告。勾选 2 份以上报告, 点「对比所选」。', 'npu-play 启动器', 'OK', 'Information') }
 })
@@ -1180,15 +1499,19 @@ $btnCDel.Add_Click({
     $t = @(Get-CmpTargets)
     if ($t.Count -eq 0) { [void][Windows.Forms.MessageBox]::Show('请先勾选或点选要删除的报告。', 'npu-play 启动器', 'OK', 'Information'); return }
     if ([Windows.Forms.MessageBox]::Show(("确定删除这 {0} 份报告吗?`n会连同原始数据 (presentmon.csv) 一起删除, 无法恢复。" -f $t.Count), 'npu-play 启动器', 'YesNo', 'Warning') -ne 'Yes') { return }
-    $root = [IO.Path]::GetFullPath($script:ReportsDir).TrimEnd('\') + '\'
-    foreach ($r in $t) {
-        $full = [IO.Path]::GetFullPath($r.Dir)
-        # 只删报告目录下、含 report.json 的子目录
-        if ($full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath (Join-Path $full 'report.json'))) {
-            try { Remove-Item -LiteralPath $full -Recurse -Force; Write-Log ('已删除报告: ' + (Split-Path -Leaf $full)) } catch { Write-Log ('删除失败: ' + $_.Exception.Message) }
-        }
-    }
+    [void](Remove-ReportDirs @($t | ForEach-Object { $_.Dir }))
     Refresh-Reports $false
+})
+$btnCExport.Add_Click({
+    $f = Get-LastCompareFile
+    if (-not $f) { [void][Windows.Forms.MessageBox]::Show('还没有生成过对比报告。勾选 2 份以上报告, 点「对比所选」。', 'npu-play 启动器', 'OK', 'Information'); return }
+    $dlg = New-Object Windows.Forms.SaveFileDialog
+    $dlg.Filter = 'HTML 报告 (*.html)|*.html'; $dlg.FileName = $f.Name; $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop'); $dlg.Title = '导出最近一次对比报告 (单个 HTML 文件, 可直接发给别人)'
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        try { Copy-Item -LiteralPath $f.FullName -Destination $dlg.FileName -Force; Write-Log ('已导出: ' + $dlg.FileName); Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $dlg.FileName) }
+        catch { Write-Log ('导出失败: ' + $_.Exception.Message) }
+    }
+    $dlg.Dispose()
 })
 $btnCGo.Add_Click({
     $c = @(Get-CmpChecked)
@@ -1222,6 +1545,7 @@ $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 500
 $timer.Add_Tick({
     Read-NewLog
+    Update-BenchProgress
     if ($script:SetupProc -and $script:SetupProc.HasExited) { Complete-EnvSetup }
     elseif ($script:UpProc -and $script:UpProc.HasExited) { Complete-UpdateProc }
     elseif ($script:BenchProc -and $script:BenchProc.HasExited) { Complete-Bench }
@@ -1238,6 +1562,7 @@ $form.Add_Shown({
 $form.Add_FormClosing({
     param($sender, $e)
     Save-Settings
+    Restore-BenchEnv
     if (-not $script:ClosingForUpdate) {
         $run = Get-Running
         if ($run.Count -gt 0) {
@@ -1249,6 +1574,9 @@ $form.Add_FormClosing({
     $timer.Stop()
 })
 
+Refresh-ResOptions
+Update-AutoSrLabel
+Refresh-Reports $true
 Update-State
 Refresh-Windows
 Refresh-BenchGames
@@ -1334,12 +1662,32 @@ if ($SelfTest) {
     $c1 = ($lvRep.Items.Count -eq 4) -and ($script:CmpChecked -eq 3) -and ($lblCSum.Text -match '基准: 原生') -and ($lblCSum.Text -notmatch '⚠')
     $c2 = (@(Sort-CmpReports (Get-CmpChecked))[0].Mode -eq 'native')
     $lvRep.Items[3].Checked = $true
+    $script:CmpSel[$lvRep.Items[3].Tag.Dir] = $true   # 自检时事件不触发, 手动同步勾选状态
     Update-CmpSummary   # 自检时窗口句柄未创建, ItemChecked 事件不会触发, 手动刷新
     $c3 = ($script:CmpChecked -eq 4) -and ($lblCSum.Text -match '游戏不一致')
     Refresh-Reports $false
     $c4 = ($script:CmpChecked -eq 4)
     if (-not ($c1 -and $c2 -and $c3 -and $c4)) { Write-Output ("CMP TAB FAIL: $c1 $c2 $c3 $c4 | " + $lblCSum.Text); Write-Output 'SELFTEST FAIL'; exit 1 }
     Write-Output 'CMP TAB PASS'
+    # 进度 / 续测 / 预检 / 筛选 / 删除
+    $g1 = Get-BenchProgress 5 10 60; $g2 = Get-BenchProgress 30 10 60; $g3 = Get-BenchProgress 200 10 60
+    $pOk = ($g1.Text -match '^预热') -and ($g2.Text -match '^采集 20/60') -and ($g3.Text -match '整理') -and ($g3.Frac -le 0.98)
+    $demo = @(Get-ReportList)
+    $dn = $demo | Where-Object { $_.Mode -eq 'native' } | Select-Object -First 1
+    $ls = @{ game = $dn.Game; done = @('native'); reports = @($dn.Dir) }
+    $ri = Get-ResumeInfo $ls $dn.Game
+    $rOk = $ri -and ($ri.Left -join ',') -eq 'autosr,npuplay' -and $null -eq (Get-ResumeInfo $ls 'other.exe') -and $null -eq (Get-ResumeInfo @{ game = $dn.Game; done = @('native'); reports = @('Z:\nope') } $dn.Game)
+    $txtBOut.Text = '1920x1080'; $txtBRender.Text = '2560x1440'; $cmbBGame.Text = 'definitely-not-running.exe  |  x'
+    $pc = Get-BenchPrecheck 'autosr' $false
+    $cOk = ($pc.Errors.Count -ge 1) -and ($pc.Warns | Where-Object { $_ -match '不小于输出' })
+    $script:CmpFilter = 'native'; Refresh-Reports $false
+    $fOk = ($lvRep.Items.Count -ge 1) -and ($lvRep.Items.Count -lt $demo.Count) -and ($script:CmpChecked -eq 4)
+    $script:CmpFilter = ''; Refresh-Reports $false
+    $delDir = $demo[0].Dir; $n0 = Remove-ReportDirs @($delDir, (Join-Path $env:TEMP 'x-not-in-reports'))
+    $dOk = ($n0 -eq 1) -and -not (Test-Path -LiteralPath $delDir)
+    Refresh-Reports $true
+    if (-not ($pOk -and $rOk -and $cOk -and $fOk -and $dOk)) { Write-Output ("NEW FEATURES FAIL: progress=$pOk resume=$rOk precheck=$cOk filter=$fOk delete=$dOk"); Write-Output 'SELFTEST FAIL'; exit 1 }
+    Write-Output 'NEW FEATURES PASS'
     Remove-Item -LiteralPath $script:ReportsDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($env:NPU_SUITE_SELFTEST_GAME) {
         # 一键测试流程 (需要一个正在出帧的真实进程; 弹窗自动应答, 不会打开浏览器)
@@ -1348,7 +1696,7 @@ if ($SelfTest) {
         Set-Content -LiteralPath $fake2 -Value '@echo off' -Encoding ASCII
         $txtExe.Text = $fake2
         $cmbBGame.Text = $env:NPU_SUITE_SELFTEST_GAME + '  |  suite-test'
-        $numBSec.Value = 10; $numBWarm.Value = 2
+        $numBSec.Value = 10; $numBWarm.Value = 2; $numBCount.Value = 0; $chkBDesk.Checked = $false; $chkCompare.Checked = $false
         $mark = $txtLog.TextLength
         Start-BenchSuite
         $deadline = (Get-Date).AddSeconds(300)
