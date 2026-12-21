@@ -9,6 +9,11 @@ function Initialize-ShotLib {
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] public struct POINT { public int X, Y; }
 '@
     }
     try { [void][NpuPlay.ShotNative]::SetProcessDPIAware() } catch { }
@@ -31,7 +36,22 @@ function Test-BitmapDark($bmp) {
         $sum += 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B; $n++ } }
     return (($sum / [math]::Max(1, $n)) -lt 3.0)
 }
-# 截取游戏所在显示器的当前画面到 $path (PNG). allowNames 非空时, 前台窗口必须是其中的进程 (避免截到启动器自己).
+# 前台窗口的客户区 (不含标题栏 / 边框) 在屏幕上的矩形, 并限制在窗口所在显示器内; 取不到或太小返回 $null
+function Get-WindowClientBounds($fg) {
+    try {
+        if ([NpuPlay.ShotNative]::IsIconic($fg.Handle)) { return $null }
+        $r = New-Object NpuPlay.ShotNative+RECT
+        if (-not [NpuPlay.ShotNative]::GetClientRect($fg.Handle, [ref]$r)) { return $null }
+        $pt = New-Object NpuPlay.ShotNative+POINT
+        if (-not [NpuPlay.ShotNative]::ClientToScreen($fg.Handle, [ref]$pt)) { return $null }
+        $rect = New-Object Drawing.Rectangle($pt.X, $pt.Y, ($r.Right - $r.Left), ($r.Bottom - $r.Top))
+        $mon = [Windows.Forms.Screen]::FromHandle($fg.Handle).Bounds
+        $rect.Intersect($mon)
+        if ($rect.Width -lt 160 -or $rect.Height -lt 90) { return $null }
+        return $rect
+    } catch { return $null }
+}
+# 只截取游戏窗口的画面区域 (窗口化时不含桌面 / 其他窗口; 无边框全屏时就是整个屏幕; 取不到窗口区域时退回整个显示器) 到 $path (PNG). allowNames 非空时, 前台窗口必须是其中的进程 (避免截到启动器自己).
 # 返回 @{ ok; msg; w; h }
 function Save-ScreenShot([string]$path, [string[]]$allowNames = @()) {
     Initialize-ShotLib
@@ -41,6 +61,8 @@ function Save-ScreenShot([string]$path, [string[]]$allowNames = @()) {
     }
     $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     if ($fg) { try { $bounds = [Windows.Forms.Screen]::FromHandle($fg.Handle).Bounds } catch { } }
+    $cb = $(if ($fg) { Get-WindowClientBounds $fg } else { $null })
+    if ($cb) { $bounds = $cb }
     $bmp = $null
     try {
         $b = New-Object Drawing.Bitmap($bounds.Width, $bounds.Height)
