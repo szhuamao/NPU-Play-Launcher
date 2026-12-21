@@ -588,6 +588,24 @@ function Invoke-PackDiag([string]$outDir) {
     return (New-DiagBundle $script:DataDir $outDir $script:Version $extra)
 }
 
+# 测试结束的提示: 响一声 + 弹窗置顶到游戏前面 (报告在浏览器里打开, 全屏游戏会把它挡住, 否则不知道有没有完成)
+# 一键测试采完后检查各报告的测试条件: 桌面分辨率与声明不一致 / npu-play 没采到输出画面
+function Get-SuiteQualityWarnings($dirs) {
+    $w = @()
+    foreach ($d in @($dirs)) {
+        try {
+            $r = Get-Content -LiteralPath (Join-Path $d 'report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $dr = [string]$r.desktopRes; $o = [string]$r.outputRes
+            if ($dr -and $o -and $dr -ne $o) { $w += ('{0}: 采集时桌面分辨率是 {1}, 不是 {2}' -f $r.label, $dr, $o) }
+            if ($r.primaryFallback -eq $true) { $w += ('{0}: 没采到 npu-play 的输出画面, 数据是游戏进程的帧' -f $r.label) }
+        } catch { }
+    }
+    return $w
+}
+function Show-BenchDone([string]$text, [string]$icon = 'Information') {
+    try { [Media.SystemSounds]::Asterisk.Play() } catch { }
+    [void](Ask-Box $text 'OK' $icon 'OK')
+}
 function Complete-Bench {
     Read-NewLog
     $code = Get-LogResult $script:BenchLog
@@ -628,7 +646,21 @@ function Complete-Bench {
         Write-Log "== 性能${what}未完成 (退出码 $code), 原因见上方输出 =="
         Write-Log ('完整日志: ' + $script:BenchLog)
     }
-    if ($S -and $kind -eq 'compare') { End-BenchSuite } else { if ($kind -eq 'capture') { Refresh-Reports $true }; Update-State }
+    $nSuite = $(if ($S) { @($S.Reports).Count } else { 0 })
+    if ($S -and $kind -eq 'compare') {
+        $qw = @(Get-SuiteQualityWarnings @($S.Reports))
+        End-BenchSuite
+        if ($ok -and $qw.Count -gt 0) { Show-BenchDone ("一键测试已完成, 但测试条件有问题, 结果不可靠:`n`n - " + ($qw -join "`n - ") + "`n`n多半是游戏用了「独占全屏」: 它会自己改显示器分辨率, Auto SR 无法放大, npu-play 的叠加画面也出不来。请把游戏改成「窗口化 / 无边框全屏」后重测。`n桌面分辨率和 Auto SR 开关已恢复。`n`n报告: " + $rep) 'Warning' }
+        elseif ($ok) { Show-BenchDone ("一键测试全部完成。`n`n已采集 {0} 种方式并生成对比报告 (已在浏览器中打开, 若看不到请切换窗口)。`n桌面分辨率和 Auto SR 开关已恢复, 可以关闭游戏了。`n`n报告: {1}" -f $nSuite, $rep) }
+        else { Show-BenchDone "各方式已采集完成, 但对比报告生成失败, 原因见窗口下方日志。`n各份报告仍可在「报告对比」页勾选后重新对比。" 'Warning' }
+    } else {
+        if ($kind -eq 'capture') { Refresh-Reports $true }
+        Update-State
+        if (-not $S -and $kind -eq 'capture') {
+            if ($ok) { Show-BenchDone ("采集完成, 报告已在浏览器中打开 (若看不到请切换窗口)。`n桌面分辨率和 Auto SR 开关已恢复。`n`n{0}" -f $rep) }
+            else { Show-BenchDone '采集没有完成, 原因见窗口下方日志。' 'Warning' }
+        }
+    }
 }
 
 # ---- 一键测试三种方式: 原生 -> Auto SR -> npu-play, 采完自动生成对比报告
@@ -750,8 +782,14 @@ function Finish-BenchSuite {
         Write-Log '== 只有 1 份报告, 无法对比, 已打开该报告 =='
         $f = Join-Path $S.Reports[0] 'report.html'
         if ((Test-Path -LiteralPath $f) -and -not $env:NPU_SUITE_AUTOYES) { try { Start-Process -FilePath $f } catch { } }
+        End-BenchSuite
+        Show-BenchDone '一键测试结束: 只采集到 1 份报告, 无法对比 (已在浏览器中打开该报告)。其余方式被跳过或失败, 原因见窗口下方日志。' 'Warning'
+        return
     } else {
         Write-Log '== 没有采集到任何报告 =='
+        End-BenchSuite
+        Show-BenchDone '一键测试结束: 没有采集到任何报告, 原因见窗口下方日志。' 'Warning'
+        return
     }
     End-BenchSuite
 }
@@ -1376,9 +1414,12 @@ if (Test-Path -LiteralPath $script:Settings) {
     } catch { }
 }
 # 第一次运行: 输出分辨率默认取当前桌面分辨率, 渲染分辨率默认取它的 2/3
-if (-not $script:HadSavedOut) {
-    $dm0 = Get-DesktopMode
-    if ($dm0) { $txtBOut.Text = $dm0.Text; $ro = @(Get-RenderResOptions $dm0.Text); if ($ro.Count -ge 2) { $txtBRender.Text = $ro[1] } }
+# 上次保存的输出分辨率若是这台显示器不支持的 (换了屏幕 / 笔记本是 3:2 屏等), 也改用当前桌面分辨率
+$dm0 = Get-DesktopMode; $ml0 = @(Get-DesktopModeList)
+$savedBad = $script:HadSavedOut -and $ml0.Count -gt 0 -and ($ml0 -notcontains (ConvertFrom-ResText $txtBOut.Text).Text)
+if ($dm0 -and (-not $script:HadSavedOut -or $savedBad)) {
+    if ($savedBad) { Write-Log ('输出分辨率 {0} 不是当前显示器支持的模式, 已改为当前桌面分辨率 {1}。' -f $txtBOut.Text, $dm0.Text) }
+    $txtBOut.Text = $dm0.Text; $ro = @(Get-RenderResOptions $dm0.Text); if ($ro.Count -ge 2) { $txtBRender.Text = $ro[1] }
 }
 if ($exeFromSettings -and (Test-Path -LiteralPath $exeFromSettings -PathType Leaf)) { $txtExe.Text = $exeFromSettings }
 else { $txtExe.Text = Find-Exe }

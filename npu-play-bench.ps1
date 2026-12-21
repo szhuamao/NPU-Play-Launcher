@@ -570,7 +570,7 @@ function Get-CompareNotes($reps) {
     if ($reps.Count -gt 1 -and $dres.Count -gt 1) { $n.Add('各报告采集时的桌面 (显示器) 分辨率不一致 (' + ($dres -join ' / ') + '), 画面像素数不同, 帧率不可直接比较, 请统一后重测。') }
     foreach ($r in $reps) {
         $dr = ([string]$r.system.display -split '@')[0]
-        if ($dr -and $r.outputRes -and (& $normRes $dr) -ne (& $normRes $r.outputRes)) { $n.Add('[' + $r.label + '] 采集时桌面分辨率 (' + $dr + ') 与声明的输出分辨率 (' + $r.outputRes + ') 不一致, 请确认设置是否正确。') }
+        if ($dr -and $r.outputRes -and (& $normRes $dr) -ne (& $normRes $r.outputRes)) { $n.Add('[' + $r.label + '] 采集时桌面分辨率 (' + $dr + ') 与声明的输出分辨率 (' + $r.outputRes + ') 不一致: 多半是游戏用了「独占全屏」, 自己改了显示器分辨率 (此时 Auto SR 无法放大、npu-play 的叠加画面也出不来)。请把游戏改成「窗口化 / 无边框全屏」后重测, 或把输出分辨率改成显示器实际支持的值。') }
     }
     $sys = @($reps | ForEach-Object { '{0}|{1}|{2}' -f $_.system.build, $_.system.npuDriver, $_.system.host } | Sort-Object -Unique)
     if ($sys.Count -gt 1) { $n.Add('报告来自不同系统版本 / NPU 驱动 / 机器。') }

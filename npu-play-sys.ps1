@@ -86,7 +86,9 @@ function Get-DesktopModeList {
 function Get-OutputResOptions {
     $common = @('3840x2160', '2880x1800', '2560x1600', '2560x1440', '2560x1080', '1920x1200', '1920x1080', '1600x900', '1366x768', '1280x720')
     $list = New-Object System.Collections.Generic.List[string]
-    foreach ($x in @(Get-DesktopModeList) + $common) { if ($x -and -not $list.Contains($x)) { $list.Add($x) } }
+    # 只列显示器真正支持的分辨率 (拿不到列表时才退回常见分辨率), 避免选到设不上的值
+    $modes = @(Get-DesktopModeList)
+    foreach ($x in $(if ($modes.Count -gt 0) { $modes } else { $common })) { if ($x -and -not $list.Contains($x)) { $list.Add($x) } }
     return @($list | Sort-Object { $r = ConvertFrom-ResText $_; [long]$r.W * $r.H } -Descending)
 }
 # 渲染分辨率下拉: 按输出分辨率的 50% / 2/3 / 75% / 5/6 缩放 (取偶数) + 常见 16:9 分辨率, 只保留比输出小的
